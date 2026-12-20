@@ -49,7 +49,7 @@ impl OobService {
         Ok(Self { targets })
     }
 
-    /// Returns the configured target names in configuration order.
+    /// Returns the configured target names in alphabetical order.
     #[must_use]
     pub fn target_names(&self) -> Vec<TargetName> {
         let mut names: Vec<TargetName> = self.targets.keys().cloned().collect();

@@ -246,6 +246,14 @@ impl OobConfig {
             Some(result) => Some(result?),
         };
 
+        if auth_token.is_none() && !listen.ip().is_loopback() {
+            return Err(ServiceError::Config(
+                "listen is non-loopback but no auth token is configured; set auth.token_env or \
+                 auth.token_file (unauthenticated serving is loopback-only)"
+                    .to_owned(),
+            ));
+        }
+
         Ok(Self {
             listen,
             metrics_listen,
@@ -286,7 +294,11 @@ fn parse_listen(
 }
 
 fn resolve_credentials(creds: &CredentialsConfigFile) -> Result<DashCredentials, ServiceError> {
-    let username = if let Some(env) = &creds.username_env {
+    let username = if let (Some(env), Some(file)) = (&creds.username_env, &creds.username_file) {
+        return Err(ServiceError::Config(format!(
+            "credentials set both username_env ({env}) and username_file ({file}); pick one source"
+        )));
+    } else if let Some(env) = &creds.username_env {
         SecretSource::validate(env, "credentials.username_env")?
     } else if let Some(file) = &creds.username_file {
         SecretSource::validate_path(file, "credentials.username_file")?
@@ -295,7 +307,11 @@ fn resolve_credentials(creds: &CredentialsConfigFile) -> Result<DashCredentials,
             "credentials need username_env or username_file".to_owned(),
         ));
     };
-    let password = if let Some(env) = &creds.password_env {
+    let password = if let (Some(env), Some(file)) = (&creds.password_env, &creds.password_file) {
+        return Err(ServiceError::Config(format!(
+            "credentials set both password_env ({env}) and password_file ({file}); pick one source"
+        )));
+    } else if let Some(env) = &creds.password_env {
         SecretSource::validate(env, "credentials.password_env")?
     } else if let Some(file) = &creds.password_file {
         SecretSource::validate_path(file, "credentials.password_file")?
@@ -308,4 +324,107 @@ fn resolve_credentials(creds: &CredentialsConfigFile) -> Result<DashCredentials,
         username.resolve()?,
         password.resolve()?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn file_config(
+        listen: &str,
+        auth: &str,
+        credentials: &str,
+    ) -> Result<ConfigFile, Box<dyn std::error::Error>> {
+        Ok(serde_saphyr::from_str(&format!(
+            "listen: \"{listen}\"\n{auth}targets:\n  - name: node-a\n    endpoint: \"https://192.0.2.10:664/wsman\"\n    tls_insecure: true\n    credentials:\n{credentials}\n"
+        ))?)
+    }
+
+    fn expect_config_err(
+        result: Result<OobConfig, ServiceError>,
+        needle: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let err = match result {
+            Err(err) => err,
+            Ok(_) => return Err(format!("expected config error containing {needle:?}").into()),
+        };
+        let text = err.to_string();
+        assert!(text.contains(needle), "unexpected error: {text}");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_both_env_and_file_for_one_credential() -> TestResult {
+        let file = file_config(
+            "127.0.0.1:8080",
+            "",
+            "      username_env: NODE_A_DASH_USER\n      username_file: /run/secrets/node-a-user\n      password_env: NODE_A_DASH_PASS",
+        )?;
+        expect_config_err(OobConfig::validate(file), "both username_env")?;
+
+        let file = file_config(
+            "127.0.0.1:8080",
+            "",
+            "      username_env: NODE_A_DASH_USER\n      password_env: NODE_A_DASH_PASS\n      password_file: /run/secrets/node-a-pass",
+        )?;
+        expect_config_err(OobConfig::validate(file), "both password_env")
+    }
+
+    #[test]
+    fn fails_fast_on_missing_credential_env() -> TestResult {
+        let file = file_config(
+            "127.0.0.1:8080",
+            "",
+            "      username_env: NODE_A_DASH_USER\n      password_env: NODE_A_DASH_PASS",
+        )?;
+        expect_config_err(OobConfig::validate(file), "NODE_A_DASH_USER is not set")
+    }
+
+    #[test]
+    fn refuses_non_loopback_listen_without_auth_token() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let user_path = dir.path().join("user");
+        let pass_path = dir.path().join("pass");
+        std::fs::write(&user_path, "operator")?;
+        std::fs::write(&pass_path, "test-secret")?;
+        let file = file_config(
+            "0.0.0.0:8080",
+            "",
+            &format!(
+                "      username_file: {}\n      password_file: {}",
+                user_path.display(),
+                pass_path.display()
+            ),
+        )?;
+        expect_config_err(
+            OobConfig::validate(file),
+            "unauthenticated serving is loopback-only",
+        )
+    }
+
+    #[test]
+    fn accepts_non_loopback_listen_with_auth_token_file() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let user_path = dir.path().join("user");
+        let pass_path = dir.path().join("pass");
+        let token_path = dir.path().join("token");
+        std::fs::write(&user_path, "operator")?;
+        std::fs::write(&pass_path, "test-secret")?;
+        std::fs::write(&token_path, "token-value")?;
+        let file = file_config(
+            "0.0.0.0:8080",
+            &format!("auth:\n  token_file: {}\n", token_path.display()),
+            &format!(
+                "      username_file: {}\n      password_file: {}",
+                user_path.display(),
+                pass_path.display()
+            ),
+        )?;
+        let config = OobConfig::validate(file)?;
+        assert!(config.auth_token.is_some());
+        assert_eq!(config.targets.len(), 1);
+        Ok(())
+    }
 }

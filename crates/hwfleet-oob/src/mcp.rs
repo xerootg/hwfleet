@@ -132,7 +132,7 @@ async fn dispatch_message(state: &McpState, message: Value) -> Option<Value> {
             "missing method".to_owned(),
         ));
     };
-    let is_notification = id.is_none() || method.starts_with("notifications/");
+    let is_notification = id.is_none();
     if is_notification {
         return None;
     }

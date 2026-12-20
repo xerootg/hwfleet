@@ -7,8 +7,8 @@ metrics_listen: "0.0.0.0:9090"
 scrape_interval_secs: 60
 request_timeout_secs: 15
 
-# Bearer token for POST /mcp (recommended for all networked deployments).
-# Set auth_token_env or auth_token_file; omit only for local loopback use.
+# Bearer token for POST /mcp (required for non-loopback listen).
+# Set auth.token_env or auth.token_file; omitting both is only allowed when listen is loopback.
 auth:
   token_env: HWFLEET_OOB_AUTH_TOKEN
 

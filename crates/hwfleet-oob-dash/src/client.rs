@@ -168,8 +168,12 @@ impl DashClient {
         let mid = Uuid::new_v4().to_string();
         let enum_body = xml::build_enumerate(self.endpoint.url().as_str(), cim_class, &mid);
         let enum_resp = self.post_wsman(&enum_body).await?;
-        let Some(mut context) = xml::parse_enumerate_context(&enum_resp)? else {
-            return Ok(Vec::new());
+        // Some controllers answer Enumerate with a one-shot WS-Enumeration response: inline
+        // `<Items>` and no `<EnumerationContext>`. Parse the envelope generically so those
+        // items are returned instead of an empty result.
+        let first_page = xml::parse_pull_response(&enum_resp)?;
+        let Some(mut context) = first_page.next_context else {
+            return Ok(first_page.items);
         };
 
         let mut all_items = Vec::new();
@@ -213,50 +217,51 @@ impl DashClient {
 
     /// Reads hardware inventory across standard DMTF DASH CIM classes.
     ///
-    /// Optional classes that return empty results or faults on a given controller are omitted
-    /// rather than failing the entire inventory query, while `Identify` must succeed.
+    /// Optional classes that return a SOAP fault on a given controller are omitted rather than
+    /// failing the entire inventory query; every other error propagates, while `Identify` must
+    /// succeed.
     pub async fn hardware_inventory(&self) -> Result<HardwareInventory, DashError> {
         let identify = self.identify().await?;
 
         let system = self
             .enumerate_optional(CLASS_COMPUTER_SYSTEM)
-            .await
+            .await?
             .into_iter()
             .next()
             .map(|inst| xml::instance_to_computer_system(&inst));
         let chassis = self
             .enumerate_optional(CLASS_CHASSIS)
-            .await
+            .await?
             .into_iter()
             .next()
             .map(|inst| xml::instance_to_chassis(&inst));
         let bios = self
             .enumerate_optional(CLASS_BIOS_ELEMENT)
-            .await
+            .await?
             .into_iter()
             .next()
             .map(|inst| xml::instance_to_bios(&inst));
         let processors = self
             .enumerate_optional(CLASS_PROCESSOR)
-            .await
+            .await?
             .iter()
             .map(xml::instance_to_processor)
             .collect();
         let memory = self
             .enumerate_optional(CLASS_PHYSICAL_MEMORY)
-            .await
+            .await?
             .iter()
             .map(xml::instance_to_memory)
             .collect();
         let sensors = self
             .enumerate_optional(CLASS_NUMERIC_SENSOR)
-            .await
+            .await?
             .iter()
             .map(xml::instance_to_sensor)
             .collect();
         let fans = self
             .enumerate_optional(CLASS_FAN)
-            .await
+            .await?
             .iter()
             .map(xml::instance_to_fan)
             .collect();
@@ -327,8 +332,14 @@ impl DashClient {
         })
     }
 
-    async fn enumerate_optional(&self, cim_class: &str) -> Vec<CimInstance> {
-        self.enumerate_class(cim_class).await.unwrap_or_default()
+    /// Enumerates an optional inventory class: a SOAP fault yields an empty result (the
+    /// controller does not implement the class), while any other error propagates.
+    async fn enumerate_optional(&self, cim_class: &str) -> Result<Vec<CimInstance>, DashError> {
+        match self.enumerate_class(cim_class).await {
+            Ok(items) => Ok(items),
+            Err(DashError::SoapFault { .. }) => Ok(Vec::new()),
+            Err(err) => Err(err),
+        }
     }
 
     async fn post_wsman(&self, soap_body: &str) -> Result<String, DashError> {

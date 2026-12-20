@@ -243,9 +243,11 @@ fn split_auth_params(input: &str) -> Result<Vec<(String, String)>, DashError> {
             let mut closed = false;
             while i < bytes.len() {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 1;
-                    s.push(bytes[i] as char);
-                    i += 1;
+                    let ch = input[i + 1..].chars().next().ok_or_else(|| {
+                        DashError::DigestChallenge("unexpected end of quoted value".to_owned())
+                    })?;
+                    s.push(ch);
+                    i += 1 + ch.len_utf8();
                 } else if bytes[i] == b'"' {
                     i += 1;
                     closed = true;
@@ -316,6 +318,16 @@ mod tests {
             assert_eq!(challenge.qop.as_deref(), Some("auth"));
             assert_eq!(challenge.opaque.as_deref(), Some("733389c4"));
             assert_eq!(challenge.algorithm, DigestAlgorithm::Md5);
+        }
+    }
+
+    #[test]
+    fn decodes_escaped_multibyte_in_quoted_values() {
+        let header = r#"Digest realm="r\é\a\lm", nonce="abc""#;
+        let challenge = DigestChallenge::parse_headers([header]);
+        assert!(challenge.is_ok(), "challenge: {:?}", challenge);
+        if let Ok(challenge) = challenge {
+            assert_eq!(challenge.realm, "réalm");
         }
     }
 

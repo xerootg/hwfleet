@@ -135,7 +135,9 @@ impl PowerState {
     #[must_use]
     pub fn from_cim_code(code: u16) -> Self {
         match code {
-            0 | 1 => Self::Unknown,
+            // CIM code 0 is "Unknown"; code 1 is "Other" (vendor-specific), kept as its raw code.
+            0 => Self::Unknown,
+            1 => Self::Other(1),
             2 => Self::On,
             3 => Self::SleepLight,
             4 => Self::SleepDeep,
@@ -510,6 +512,9 @@ mod tests {
         assert_eq!(PowerState::On.metric_value(), 2);
         assert_eq!(PowerState::from_cim_code(0), PowerState::Unknown);
         assert_eq!(PowerState::Unknown.metric_value(), -1);
+        // CIM code 1 is "Other": the raw code is kept so metrics report 1, not -1.
+        assert_eq!(PowerState::from_cim_code(1), PowerState::Other(1));
+        assert_eq!(PowerState::Other(1).metric_value(), 1);
         assert_eq!(PowerState::from_cim_code(12), PowerState::OffSoftGraceful);
         assert_eq!(PowerState::from_cim_code(99), PowerState::Other(99));
     }

@@ -404,42 +404,6 @@ pub fn parse_identify(xml: &str) -> Result<IdentifyInfo, DashError> {
     Ok(info)
 }
 
-/// Extracts `<EnumerationContext>` from an `EnumerateResponse` envelope.
-pub fn parse_enumerate_context(xml: &str) -> Result<Option<String>, DashError> {
-    check_soap_fault(xml)?;
-    let mut reader = Reader::from_str(xml);
-    let mut in_ctx = false;
-    let mut ctx = String::new();
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) => {
-                if local_name_string(e.local_name().into_inner()) == "EnumerationContext" {
-                    in_ctx = true;
-                }
-            }
-            Ok(Event::End(e)) => {
-                if local_name_string(e.local_name().into_inner()) == "EnumerationContext" {
-                    in_ctx = false;
-                }
-            }
-            Ok(Event::Text(t)) if in_ctx => {
-                let text = t.xml_content(XmlVersion::Implicit1_0);
-                ctx.push_str(text.trim());
-            }
-            Ok(Event::Eof) => break,
-            Err(err) => return Err(DashError::Xml(err.to_string())),
-            _ => {}
-        }
-    }
-
-    if ctx.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(ctx))
-    }
-}
-
 /// Parses a WS-Enumeration `PullResponse` page, including items, next context, and `EndOfSequence`.
 pub fn parse_pull_response(xml: &str) -> Result<PullPage, DashError> {
     check_soap_fault(xml)?;
@@ -450,7 +414,8 @@ pub fn parse_pull_response(xml: &str) -> Result<PullPage, DashError> {
 
     let mut in_ctx = false;
     let mut in_items = false;
-    // Depth relative to `<Items>`: 1 = CIM instance element, 2 = direct property element.
+    // Depth relative to `<Items>`: 1 = CIM instance element, 2 = direct property element
+    // (deeper elements nest inside a property and contribute their text to it).
     let mut item_depth: usize = 0;
     let mut current_item: Option<CimInstance> = None;
     let mut current_prop: Option<String> = None;
@@ -490,7 +455,21 @@ pub fn parse_pull_response(xml: &str) -> Result<PullPage, DashError> {
             }
             Ok(Event::Empty(e)) => {
                 let local = local_name_string(e.local_name().into_inner());
-                if !in_items && local == "EndOfSequence" {
+                if in_items {
+                    // Self-closing elements sit at depth `item_depth + 1` (no End follows,
+                    // so the depth counter is not moved): an instance at depth 0, a direct
+                    // property at depth 1, and a nested element inside a property beyond it.
+                    if item_depth == 0 {
+                        items.push(CimInstance {
+                            class_name: local,
+                            properties: BTreeMap::new(),
+                        });
+                    } else if item_depth == 1
+                        && let Some(item) = current_item.as_mut()
+                    {
+                        item.properties.entry(local).or_default();
+                    }
+                } else if local == "EndOfSequence" {
                     end_of_sequence = true;
                 }
             }
@@ -498,7 +477,7 @@ pub fn parse_pull_response(xml: &str) -> Result<PullPage, DashError> {
                 let decoded = t.xml_content(XmlVersion::Implicit1_0);
                 if in_ctx {
                     next_context.push_str(decoded.trim());
-                } else if in_items && item_depth == 2 && current_prop.is_some() {
+                } else if in_items && item_depth >= 2 && current_prop.is_some() {
                     current_text.push_str(&decoded);
                 }
             }
@@ -887,5 +866,102 @@ mod tests {
         assert!(xml.contains("<p:PowerState>12</p:PowerState>"));
         assert!(xml.contains("PWRMgmt:1"));
         assert!(xml.contains("RequestPowerStateChange"));
+    }
+
+    #[test]
+    fn parses_one_shot_enumerate_response_with_inline_items() {
+        let xml = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:wsen="http://schemas.xmlsoap.org/ws/2004/09/enumeration">
+  <s:Body>
+    <wsen:EnumerateResponse>
+      <wsen:Items>
+        <p:CIM_ComputerSystem xmlns:p="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_ComputerSystem">
+          <p:Name>node-a</p:Name>
+        </p:CIM_ComputerSystem>
+      </wsen:Items>
+      <wsen:EndOfSequence/>
+    </wsen:EnumerateResponse>
+  </s:Body>
+</s:Envelope>"#;
+        let page = parse_pull_response(xml);
+        assert!(page.is_ok(), "one-shot EnumerateResponse: {:?}", page);
+        let Ok(page) = page else {
+            return;
+        };
+        assert!(page.next_context.is_none());
+        assert!(page.end_of_sequence);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].class_name, "CIM_ComputerSystem");
+        assert_eq!(
+            page.items[0].properties.get("Name").map(Vec::as_slice),
+            Some(&["node-a".to_owned()][..])
+        );
+    }
+
+    #[test]
+    fn keeps_self_closing_instances_and_nested_property_text() {
+        let xml = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:wsen="http://schemas.xmlsoap.org/ws/2004/09/enumeration">
+  <s:Body>
+    <wsen:PullResponse>
+      <wsen:Items>
+        <p:CIM_Processor xmlns:p="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_Processor">
+          <p:ElementName>CPU0</p:ElementName>
+          <p:Voltage/>
+        </p:CIM_Processor>
+        <p:CIM_Chassis xmlns:p="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_Chassis"/>
+      </wsen:Items>
+      <wsen:EndOfSequence/>
+    </wsen:PullResponse>
+  </s:Body>
+</s:Envelope>"#;
+        let page = parse_pull_response(xml);
+        assert!(page.is_ok(), "pull response: {:?}", page);
+        let Ok(page) = page else {
+            return;
+        };
+        assert_eq!(page.items.len(), 2);
+
+        assert_eq!(page.items[0].class_name, "CIM_Processor");
+        assert_eq!(
+            page.items[0]
+                .properties
+                .get("ElementName")
+                .map(Vec::as_slice),
+            Some(&["CPU0".to_owned()][..])
+        );
+        assert!(page.items[0].properties.contains_key("Voltage"));
+
+        assert_eq!(page.items[1].class_name, "CIM_Chassis");
+        assert!(page.items[1].properties.is_empty());
+    }
+
+    #[test]
+    fn collects_text_nested_deeper_than_direct_properties() {
+        let xml = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:wsen="http://schemas.xmlsoap.org/ws/2004/09/enumeration">
+  <s:Body>
+    <wsen:PullResponse>
+      <wsen:Items>
+        <p:CIM_BIOSElement xmlns:p="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_BIOSElement">
+          <p:ElementName>
+            <p:DisplayName>Firmware 1.0</p:DisplayName>
+          </p:ElementName>
+        </p:CIM_BIOSElement>
+      </wsen:Items>
+      <wsen:EndOfSequence/>
+    </wsen:PullResponse>
+  </s:Body>
+</s:Envelope>"#;
+        let page = parse_pull_response(xml);
+        assert!(page.is_ok(), "pull response: {:?}", page);
+        let Ok(page) = page else {
+            return;
+        };
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(
+            page.items[0]
+                .properties
+                .get("ElementName")
+                .map(Vec::as_slice),
+            Some(&["Firmware 1.0".to_owned()][..])
+        );
     }
 }
