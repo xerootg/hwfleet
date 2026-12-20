@@ -110,11 +110,19 @@ impl SecretSource {
     fn resolve(&self) -> Result<Secret, ServiceError> {
         match self {
             Self::Env(name) => {
-                let raw = std::env::var(name).map_err(|_| {
-                    ServiceError::Config(format!(
-                        "credential environment variable {name} is not set"
-                    ))
-                })?;
+                let raw = match std::env::var(name) {
+                    Ok(value) => value,
+                    Err(std::env::VarError::NotPresent) => {
+                        return Err(ServiceError::Config(format!(
+                            "credential environment variable {name} is not set"
+                        )));
+                    }
+                    Err(std::env::VarError::NotUnicode(_)) => {
+                        return Err(ServiceError::Config(format!(
+                            "credential environment variable {name} holds non-UTF-8 data"
+                        )));
+                    }
+                };
                 Secret::new(name.as_str(), raw).map_err(|err| ServiceError::Config(err.to_string()))
             }
             Self::File(path) => {
@@ -184,7 +192,11 @@ impl OobConfig {
         }
 
         let auth_token = file.auth.as_ref().map(|auth| {
-            if let Some(env) = &auth.token_env {
+            if let (Some(env), Some(file_path)) = (&auth.token_env, &auth.token_file) {
+                Err(ServiceError::Config(format!(
+                    "auth sets both token_env ({env}) and token_file ({file_path}); pick one source"
+                )))
+            } else if let Some(env) = &auth.token_env {
                 SecretSource::validate(env, "auth.token_env").and_then(|src| src.resolve())
             } else if let Some(file_path) = &auth.token_file {
                 SecretSource::validate_path(file_path, "auth.token_file")

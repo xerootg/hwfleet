@@ -136,6 +136,9 @@ impl Metrics {
     }
 
     /// Renders the Prometheus text exposition.
+    ///
+    /// HELP/TYPE lines are emitted once per metric family, before the per-target
+    /// samples: the exposition grammar rejects a second HELP line for one name.
     #[must_use]
     pub fn render(&self) -> String {
         let guard = self
@@ -154,57 +157,68 @@ impl Metrics {
             escape_label(self.version)
         ));
 
+        if names.is_empty() {
+            return out;
+        }
+
+        out.push_str(
+            "# HELP hwfleet_oob_target_up Whether the last scrape of this target succeeded.\n",
+        );
+        out.push_str("# TYPE hwfleet_oob_target_up gauge\n");
+        out.push_str(
+            "# HELP hwfleet_oob_power_state CIM power state code of the host (-1 unknown).\n",
+        );
+        out.push_str("# TYPE hwfleet_oob_power_state gauge\n");
+        out.push_str(
+            "# HELP hwfleet_oob_scrape_errors_total Failed scrapes since process start.\n",
+        );
+        out.push_str("# TYPE hwfleet_oob_scrape_errors_total counter\n");
+        out.push_str(
+            "# HELP hwfleet_oob_scrape_duration_seconds Duration of the last scrape attempt.\n",
+        );
+        out.push_str("# TYPE hwfleet_oob_scrape_duration_seconds gauge\n");
+        out.push_str("# HELP hwfleet_oob_scrape_last_success_timestamp_seconds Unix time of the last successful scrape.\n");
+        out.push_str("# TYPE hwfleet_oob_scrape_last_success_timestamp_seconds gauge\n");
+        out.push_str(
+            "# HELP hwfleet_oob_controller_info Controller identity from Identify with value 1.\n",
+        );
+        out.push_str("# TYPE hwfleet_oob_controller_info gauge\n");
+        out.push_str(
+            "# HELP hwfleet_oob_power_actions_total Power action attempts by action and outcome.\n",
+        );
+        out.push_str("# TYPE hwfleet_oob_power_actions_total counter\n");
+
         for name in names {
             let t = &guard[name];
             let label = format!("target=\"{}\"", escape_label(name.as_str()));
 
-            out.push_str(
-                "# HELP hwfleet_oob_target_up Whether the last scrape of this target succeeded.\n",
-            );
-            out.push_str("# TYPE hwfleet_oob_target_up gauge\n");
             out.push_str(&format!(
                 "hwfleet_oob_target_up{{{label}}} {}\n",
                 i8::from(t.up)
             ));
 
-            out.push_str(
-                "# HELP hwfleet_oob_power_state CIM power state code of the host (-1 unknown).\n",
-            );
-            out.push_str("# TYPE hwfleet_oob_power_state gauge\n");
             out.push_str(&format!(
                 "hwfleet_oob_power_state{{{label}}} {}\n",
                 t.power_state.metric_value()
             ));
 
-            out.push_str(
-                "# HELP hwfleet_oob_scrape_errors_total Failed scrapes since process start.\n",
-            );
-            out.push_str("# TYPE hwfleet_oob_scrape_errors_total counter\n");
             out.push_str(&format!(
                 "hwfleet_oob_scrape_errors_total{{{label}}} {}\n",
                 t.scrape_errors
             ));
 
-            out.push_str(
-                "# HELP hwfleet_oob_scrape_duration_seconds Duration of the last scrape attempt.\n",
-            );
-            out.push_str("# TYPE hwfleet_oob_scrape_duration_seconds gauge\n");
             out.push_str(&format!(
                 "hwfleet_oob_scrape_duration_seconds{{{label}}} {}\n",
                 t.last_scrape_seconds
             ));
 
             if let Some(ts) = t.last_success_unix {
-                out.push_str("# HELP hwfleet_oob_scrape_last_success_timestamp_seconds Unix time of the last successful scrape.\n");
-                out.push_str("# TYPE hwfleet_oob_scrape_last_success_timestamp_seconds gauge\n");
                 out.push_str(&format!(
                     "hwfleet_oob_scrape_last_success_timestamp_seconds{{{label}}} {ts}\n"
                 ));
             }
 
             if let Some(identify) = &t.identify {
-                out.push_str("# HELP hwfleet_oob_controller_info Controller identity from Identify with value 1.\n");
-                out.push_str("# TYPE hwfleet_oob_controller_info gauge\n");
                 out.push_str(&format!(
                     "hwfleet_oob_controller_info{{{label},product_vendor=\"{}\",controller_firmware=\"{}\",dash_version=\"{}\"}} 1\n",
                     escape_label(&identify.product_vendor),
@@ -216,15 +230,11 @@ impl Metrics {
             let mut actions: Vec<(&'static str, &'static str)> =
                 t.power_actions.keys().copied().collect();
             actions.sort();
-            if !actions.is_empty() {
-                out.push_str("# HELP hwfleet_oob_power_actions_total Power action attempts by action and outcome.\n");
-                out.push_str("# TYPE hwfleet_oob_power_actions_total counter\n");
-                for (action, outcome) in actions {
-                    let count = t.power_actions[&(action, outcome)];
-                    out.push_str(&format!(
-                        "hwfleet_oob_power_actions_total{{{label},action=\"{action}\",outcome=\"{outcome}\"}} {count}\n"
-                    ));
-                }
+            for (action, outcome) in actions {
+                let count = t.power_actions[&(action, outcome)];
+                out.push_str(&format!(
+                    "hwfleet_oob_power_actions_total{{{label},action=\"{action}\",outcome=\"{outcome}\"}} {count}\n"
+                ));
             }
         }
 
@@ -276,7 +286,8 @@ mod tests {
         let text = metrics.render();
         assert!(text.contains("hwfleet_oob_target_up{target=\"node-a\"} 0"));
         assert!(text.contains("hwfleet_oob_power_state{target=\"node-a\"} -1"));
-        assert!(!text.contains("hwfleet_oob_controller_info"));
+        // HELP/TYPE for controller_info is always emitted; the sample is not.
+        assert!(!text.contains("hwfleet_oob_controller_info{"));
         Ok(())
     }
 
@@ -316,6 +327,28 @@ mod tests {
         assert!(text.contains(
             "hwfleet_oob_power_actions_total{target=\"node-a\",action=\"off_hard\",outcome=\"denied\"} 1"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn emits_help_and_type_once_per_family_across_targets() -> Result<(), OobError> {
+        let metrics = Metrics::new("0.1.0-test");
+        metrics.register_target(&TargetName::parse("node-a")?);
+        metrics.register_target(&TargetName::parse("node-b")?);
+        let text = metrics.render();
+        assert_eq!(text.matches("# HELP hwfleet_oob_target_up").count(), 1);
+        assert_eq!(text.matches("# TYPE hwfleet_oob_target_up").count(), 1);
+        assert_eq!(text.matches("# HELP hwfleet_oob_power_state").count(), 1);
+        assert_eq!(
+            text.matches("hwfleet_oob_target_up{target=\"node-a\"}")
+                .count(),
+            1
+        );
+        assert_eq!(
+            text.matches("hwfleet_oob_target_up{target=\"node-b\"}")
+                .count(),
+            1
+        );
         Ok(())
     }
 
