@@ -1,0 +1,31 @@
+# Example hwfleet-oob configuration (synthetic RFC 5737 placeholders).
+# Credentials are always read from environment variables or mounted Secret files,
+# never embedded inline in configuration.
+
+listen: "0.0.0.0:8080"
+metrics_listen: "0.0.0.0:9090"
+scrape_interval_secs: 60
+request_timeout_secs: 15
+
+# Bearer token for POST /mcp (recommended for all networked deployments).
+# Set auth_token_env or auth_token_file; omit only for local loopback use.
+auth:
+  token_env: HWFLEET_OOB_AUTH_TOKEN
+
+targets:
+  - name: node-a
+    endpoint: "https://192.0.2.10:664/wsman"
+    # Self-signed controller certificates require explicit opt-in per target.
+    tls_insecure: true
+    # Power-changing MCP tools are disabled by default and also require confirm=true.
+    allow_power_control: false
+    credentials:
+      username_env: NODE_A_DASH_USER
+      password_env: NODE_A_DASH_PASS
+
+  - name: node-b
+    endpoint: "http://198.51.100.20:623/wsman"
+    allow_power_control: false
+    credentials:
+      username_file: /run/secrets/node-b/username
+      password_file: /run/secrets/node-b/password

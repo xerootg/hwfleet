@@ -1,0 +1,28 @@
+[package]
+name = "hwfleet-oob-dash"
+description = "Standard DMTF DASH WS-Management client over reqwest with HTTP Digest authentication"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# Exposes an in-process fake WS-Man server for self-contained integration tests.
+testkit = []
+
+[dependencies]
+hwfleet-oob-core.workspace = true
+http.workspace = true
+md-5.workspace = true
+quick-xml.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+url.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

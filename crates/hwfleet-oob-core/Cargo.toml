@@ -1,0 +1,14 @@
+[package]
+name = "hwfleet-oob-core"
+description = "Pure out-of-band management domain types and power-control safety policy for hwfleet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true
