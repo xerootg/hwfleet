@@ -569,6 +569,17 @@ targets:
         ))
     }
 
+    /// Drives the router directly; `Router::oneshot` is infallible.
+    async fn oneshot_ok(
+        router: &Router,
+        req: axum::http::Request<Body>,
+    ) -> axum::response::Response {
+        match router.clone().oneshot(req).await {
+            Ok(resp) => resp,
+            Err(never) => match never {},
+        }
+    }
+
     async fn dispatch(router: &Router, message: Value) -> Result<(StatusCode, String), String> {
         let bytes = serde_json::to_vec(&message).map_err(|err| err.to_string())?;
         let req = axum::http::Request::builder()
@@ -576,11 +587,7 @@ targets:
             .uri("/mcp")
             .body(Body::from(bytes))
             .map_err(|err| err.to_string())?;
-        let resp = router
-            .clone()
-            .oneshot(req)
-            .await
-            .map_err(|err| err.to_string())?;
+        let resp = oneshot_ok(router, req).await;
         let status = resp.status();
         let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
             .await
@@ -760,11 +767,7 @@ targets:
             .uri("/mcp")
             .body(Body::from(bytes))
             .map_err(|err| err.to_string())?;
-        let resp = router
-            .clone()
-            .oneshot(req)
-            .await
-            .map_err(|err| err.to_string())?;
+        let resp = oneshot_ok(&router, req).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
         let bytes = serde_json::to_vec(&json!({
@@ -777,7 +780,7 @@ targets:
             .header(AUTHORIZATION, "Bearer unit-test-token")
             .body(Body::from(bytes))
             .map_err(|err| err.to_string())?;
-        let resp = router.oneshot(req).await.map_err(|err| err.to_string())?;
+        let resp = oneshot_ok(&router, req).await;
         assert_eq!(resp.status(), StatusCode::OK);
         Ok(())
     }
