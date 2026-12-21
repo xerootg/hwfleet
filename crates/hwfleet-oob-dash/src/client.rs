@@ -1,4 +1,8 @@
-//! Async DMTF DASH WS-Management client built on `reqwest`.
+//! Async DMTF DASH WS-Management client.
+//!
+//! HTTP transport lives in [`crate::transport`]: a minimal blocking HTTP/1.1
+//! client (plain TCP or OpenSSL) tuned for embedded DASH controllers, driven
+//! from `spawn_blocking`.
 
 use std::fmt;
 use std::time::Duration;
@@ -6,25 +10,23 @@ use std::time::Duration;
 use hwfleet_oob_core::{
     HardwareInventory, IdentifyInfo, PowerChangeReceipt, PowerPermit, PowerStatus, Secret,
 };
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
 use url::Url;
 use uuid::Uuid;
 
 use crate::digest::DigestChallenge;
 use crate::error::DashError;
+use crate::transport;
 use crate::xml::{
     self, CLASS_ASSOCIATED_POWER_MANAGEMENT_SERVICE, CLASS_BIOS_ELEMENT, CLASS_CHASSIS,
     CLASS_COMPUTER_SYSTEM, CLASS_FAN, CLASS_NUMERIC_SENSOR, CLASS_PHYSICAL_MEMORY,
     CLASS_POWER_MANAGEMENT_SERVICE, CLASS_PROCESSOR, CimInstance, SystemRef,
 };
 
-const SOAP_CONTENT_TYPE: &str = "application/soap+xml;charset=UTF-8";
 /// Safety bound on `Pull` calls: embedded controllers commonly return one item per
 /// `Pull` (Realtek does), so the bound must sit above any plausible instance count.
 const MAX_PULL_ITERATIONS: usize = 512;
 /// Safety bound on accumulated instances per enumeration.
 const MAX_PULL_ITEMS: usize = 256;
-const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const PULL_BATCH_SIZE: u32 = 16;
 
 /// Validated DASH controller endpoint configuration.
@@ -94,7 +96,9 @@ impl DashEndpoint {
         self.timeout
     }
 
-    fn request_uri(&self) -> String {
+    /// Request target (path plus query) used for both the HTTP request line and
+    /// the digest URI signature.
+    pub(crate) fn request_uri(&self) -> String {
         match self.url.query() {
             Some(q) => format!("{}?{q}", self.url.path()),
             None => self.url.path().to_owned(),
@@ -131,7 +135,6 @@ impl fmt::Debug for DashCredentials {
 pub struct DashClient {
     endpoint: DashEndpoint,
     credentials: DashCredentials,
-    http: reqwest::Client,
 }
 
 impl fmt::Debug for DashClient {
@@ -144,19 +147,11 @@ impl fmt::Debug for DashClient {
 }
 
 impl DashClient {
-    /// Builds a [`DashClient`] with an isolated HTTP/1.1 `reqwest::Client`.
+    /// Builds a [`DashClient`] for the endpoint.
     pub fn new(endpoint: DashEndpoint, credentials: DashCredentials) -> Result<Self, DashError> {
-        let http = reqwest::Client::builder()
-            .http1_only()
-            .no_proxy()
-            .timeout(endpoint.timeout())
-            .connect_timeout(endpoint.timeout().min(Duration::from_secs(10)))
-            .danger_accept_invalid_certs(endpoint.tls_insecure())
-            .build()?;
         Ok(Self {
             endpoint,
             credentials,
-            http,
         })
     }
 
@@ -365,27 +360,14 @@ impl DashClient {
     }
 
     async fn post_wsman(&self, soap_body: &str) -> Result<String, DashError> {
-        let initial = self
-            .http
-            .post(self.endpoint.url().clone())
-            .header(CONTENT_TYPE, SOAP_CONTENT_TYPE)
-            .body(soap_body.to_owned())
-            .send()
-            .await?;
+        let initial = transport::post(&self.endpoint, soap_body, None).await?;
 
-        let response = if initial.status() == reqwest::StatusCode::UNAUTHORIZED {
-            // Extract all WWW-Authenticate headers and drop the 401 response immediately without
-            // awaiting its body: embedded DASH TLS stacks commonly close TCP on 401 without a
-            // TLS close_notify alert, which would otherwise trigger an UnexpectedEof read error.
-            let challenges: Vec<String> = initial
-                .headers()
-                .get_all(WWW_AUTHENTICATE)
-                .iter()
-                .filter_map(|v| v.to_str().ok().map(str::to_owned))
-                .collect();
-            drop(initial);
-
-            let challenge = DigestChallenge::parse_headers(challenges.iter().map(String::as_str))?;
+        let response = if initial.status == 401 {
+            // The challenge arrives on a connection the controller then closes; the
+            // authorized request below opens a fresh one.
+            let challenge = DigestChallenge::parse_headers(
+                initial.www_authenticate.iter().map(String::as_str),
+            )?;
             let cnonce = Uuid::new_v4().simple().to_string();
             let auth_header = challenge.authorization_header(
                 "POST",
@@ -395,64 +377,36 @@ impl DashClient {
                 1,
                 &cnonce,
             )?;
-
-            self.http
-                .post(self.endpoint.url().clone())
-                .header(CONTENT_TYPE, SOAP_CONTENT_TYPE)
-                .header(AUTHORIZATION, auth_header)
-                .body(soap_body.to_owned())
-                .send()
-                .await?
+            Some(transport::post(&self.endpoint, soap_body, Some(&auth_header)).await?)
         } else {
-            initial
+            None
         };
 
-        let status = response.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            drop(response);
+        let response = response.unwrap_or(initial);
+        if response.status == 401 {
             return Err(DashError::Unauthorized {
                 reason: "controller rejected HTTP Digest credentials".to_owned(),
             });
         }
 
-        let body = read_bounded_body(response, MAX_RESPONSE_BYTES).await?;
-        if !status.is_success() {
-            xml::check_soap_fault(&body)?;
-            let detail = body.chars().take(240).collect();
+        if !(200..300).contains(&response.status) {
+            xml::check_soap_fault(&response.body)?;
+            let detail = response.body.chars().take(240).collect();
             return Err(DashError::HttpStatus {
-                status: status.as_u16(),
+                status: response.status,
                 detail,
             });
         }
 
-        xml::check_soap_fault(&body)?;
-        Ok(body)
+        xml::check_soap_fault(&response.body)?;
+        Ok(response.body)
     }
-}
-
-async fn read_bounded_body(
-    mut response: reqwest::Response,
-    limit: usize,
-) -> Result<String, DashError> {
-    if let Some(len) = response.content_length()
-        && len as usize > limit
-    {
-        return Err(DashError::ResponseTooLarge { limit });
-    }
-    let mut buf = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        if buf.len().saturating_add(chunk.len()) > limit {
-            return Err(DashError::ResponseTooLarge { limit });
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testkit::FakeDashServer;
+    use crate::testkit::{FakeDashServer, Framing};
     use hwfleet_oob_core::{
         PowerAction, PowerPolicy, PowerRequest, PowerState, SafetyGuard, TargetName,
     };
@@ -549,6 +503,38 @@ mod tests {
 
         let power = client.power_status().await?;
         assert_eq!(power.power_state, PowerState::On);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn client_reads_chunked_and_eof_framed_responses() -> TestResult {
+        for framing in [Framing::Chunked, Framing::EofFramed] {
+            let (server, client) = test_client("operator", "test-secret").await?;
+            server.set_framing(framing).await;
+            let id = client.identify().await?;
+            assert_eq!(id.product_vendor, "SyntheticDASH", "framing {framing:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn client_reassembles_split_writes() -> TestResult {
+        let (server, client) = test_client("operator", "test-secret").await?;
+        server.set_split_writes(true).await;
+        let id = client.identify().await?;
+        assert_eq!(id.product_vendor, "SyntheticDASH");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn client_rejects_premature_close_mid_body() -> TestResult {
+        let (server, client) = test_client("operator", "test-secret").await?;
+        server.set_truncate_body(true).await;
+        let res = client.identify().await;
+        assert!(
+            matches!(res, Err(DashError::Transport(_))),
+            "expected transport error on truncated body, got {res:?}"
+        );
         Ok(())
     }
 }

@@ -34,7 +34,6 @@ clap = { version = "4.6", features = ["derive"] }
 http = "1.6"
 md-5 = "0.11.0"
 quick-xml = "0.42.0"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "charset"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
@@ -45,5 +44,6 @@ thiserror = "2.0"
 tokio = { version = "1.51", default-features = false, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["env-filter", "fmt", "json", "std"] }
+openssl = "0.10.83"
 url = "2.5.9"
 uuid = { version = "1.29.3", features = ["v4"] }
