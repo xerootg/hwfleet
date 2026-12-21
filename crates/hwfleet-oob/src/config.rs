@@ -210,6 +210,12 @@ impl OobConfig {
                 ))
             }
         });
+        // Resolve the auth token before any target credential I/O so an `auth:`
+        // misconfiguration is reported first and never shadowed by a target error.
+        let auth_token = match auth_token {
+            None => None,
+            Some(result) => Some(result?),
+        };
 
         let mut targets = Vec::new();
         let mut seen = HashSet::new();
@@ -243,11 +249,6 @@ impl OobConfig {
                 "configuration must define at least one target".to_owned(),
             ));
         }
-
-        let auth_token = match auth_token {
-            None => None,
-            Some(result) => Some(result?),
-        };
 
         if auth_token.is_none() && !listen.ip().is_loopback() {
             return Err(ServiceError::Config(

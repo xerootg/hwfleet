@@ -33,6 +33,9 @@ use crate::service::OobService;
 
 /// Maximum JSON-RPC batch size accepted on `POST /mcp`.
 const MAX_BATCH_MESSAGES: usize = 32;
+/// Total wall-clock budget for one batch: a 32-message batch of controller reads
+/// must not hold the connection for minutes.
+const MAX_BATCH_TIME: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// Shared state for the MCP router.
 #[derive(Debug, Clone)]
@@ -64,7 +67,8 @@ async fn post_mcp(State(state): State<McpState>, headers: HeaderMap, body: Bytes
     };
     match parsed {
         Value::Array(messages) => {
-            // Bound batch fan-out: each `tools/call` performs a serial controller request.
+            // Bound batch fan-out: each `tools/call` performs a serial controller request,
+            // so one batch could otherwise hold the connection for minutes.
             if messages.len() > MAX_BATCH_MESSAGES {
                 return plain_status(
                     StatusCode::BAD_REQUEST,
@@ -72,10 +76,21 @@ async fn post_mcp(State(state): State<McpState>, headers: HeaderMap, body: Bytes
                 );
             }
             let mut responses = Vec::new();
-            for message in messages {
-                if let Some(resp) = dispatch_message(&state, message).await {
-                    responses.push(resp);
+            let dispatch_all = async {
+                for message in messages {
+                    if let Some(resp) = dispatch_message(&state, message).await {
+                        responses.push(resp);
+                    }
                 }
+            };
+            if tokio::time::timeout(MAX_BATCH_TIME, dispatch_all)
+                .await
+                .is_err()
+            {
+                return plain_status(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    format!("batch exceeded {MAX_BATCH_TIME:?}"),
+                );
             }
             if responses.is_empty() {
                 plain_status(StatusCode::ACCEPTED, "")

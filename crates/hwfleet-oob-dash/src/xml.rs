@@ -533,7 +533,10 @@ pub fn parse_power_change_response(xml: &str) -> Result<(u32, Option<String>), D
     let mut current_tag: Option<String> = None;
     let mut in_output = false;
     let mut return_value: Option<u32> = None;
-    let mut job_id: Option<String> = None;
+    let mut in_job = false;
+    let mut job_selector_prefers = false;
+    let mut preferred_job: Option<String> = None;
+    let mut fallback_job: Option<String> = None;
 
     loop {
         match reader.read_event() {
@@ -541,9 +544,22 @@ pub fn parse_power_change_response(xml: &str) -> Result<(u32, Option<String>), D
                 let local = local_name_string(e.local_name().into_inner());
                 // Scope value capture to the `RequestPowerStateChange_OUTPUT` body element
                 // so a controller echoing its request `SelectorSet` header cannot spoof
-                // the job id.
+                // the job id, and read the job id only from the `Job` out parameter: the
+                // first selector there is often a class selector, not the job identity.
                 if local == "RequestPowerStateChange_OUTPUT" {
                     in_output = true;
+                } else if in_output && local == "Job" {
+                    in_job = true;
+                    preferred_job = None;
+                } else if in_job && local == "Selector" {
+                    // `<a:Selector Name="CreationClassName">…</a:Selector>` is a class
+                    // selector; the job identity lives in the selector named after the
+                    // instance key property.
+                    job_selector_prefers = e.attributes().any(|attr| {
+                        attr.is_ok_and(|attr| {
+                            matches!(attr.value.as_ref(), "Name" | "InstanceID" | "JobName")
+                        })
+                    });
                 }
                 current_tag = Some(local);
             }
@@ -551,15 +567,15 @@ pub fn parse_power_change_response(xml: &str) -> Result<(u32, Option<String>), D
                 let local = local_name_string(e.local_name().into_inner());
                 if local == "RequestPowerStateChange_OUTPUT" {
                     in_output = false;
+                } else if local == "Job" {
+                    in_job = false;
+                    job_selector_prefers = false;
                 }
                 current_tag = None;
             }
             Ok(Event::Text(t)) => {
                 let text = t.xml_content(XmlVersion::Implicit1_0).trim().to_owned();
-                if text.is_empty() {
-                    continue;
-                }
-                if !in_output {
+                if text.is_empty() || !in_output {
                     continue;
                 }
                 match current_tag.as_deref() {
@@ -568,8 +584,16 @@ pub fn parse_power_change_response(xml: &str) -> Result<(u32, Option<String>), D
                             DashError::Xml(format!("invalid ReturnValue integer {text:?}"))
                         })?);
                     }
-                    Some("Selector") if job_id.is_none() => {
-                        job_id = Some(text);
+                    Some("Job") if in_job => {
+                        // `<p:Job>1234</p:Job>`: the out parameter is the job id itself.
+                        preferred_job.get_or_insert(text);
+                    }
+                    Some("Selector") if in_job => {
+                        if job_selector_prefers {
+                            preferred_job.get_or_insert(text);
+                        } else {
+                            fallback_job.get_or_insert(text);
+                        }
                     }
                     _ => {}
                 }
@@ -583,7 +607,7 @@ pub fn parse_power_change_response(xml: &str) -> Result<(u32, Option<String>), D
     let rv = return_value.ok_or_else(|| {
         DashError::Xml("missing ReturnValue in RequestPowerStateChange_OUTPUT".to_owned())
     })?;
-    Ok((rv, job_id))
+    Ok((rv, preferred_job.or(fallback_job)))
 }
 
 /// Converts a `CIM_PowerManagementService` instance into [`PowerServiceRef`].
@@ -881,6 +905,35 @@ mod tests {
         assert!(xml.contains("<p:PowerState>12</p:PowerState>"));
         assert!(xml.contains("PWRMgmt:1"));
         assert!(xml.contains("RequestPowerStateChange"));
+    }
+
+    #[test]
+    fn parses_power_change_output_with_job_out_parameter() {
+        // A echoed request `Selector` in the header must not become the job id; inside the
+        // output the instance-key selector wins over the class selector.
+        let xml = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing">
+  <s:Header><a:SelectorSet><a:Selector Name="Name">header-echo</a:Selector></a:SelectorSet></s:Header>
+  <s:Body>
+    <p:RequestPowerStateChange_OUTPUT xmlns:p="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_PowerManagementService">
+      <p:ReturnValue>0</p:ReturnValue>
+      <p:Job xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing">
+        <a:Address>https://192.0.2.10:664/wsman</a:Address>
+        <a:ReferenceParameters>
+          <a:SelectorSet>
+            <a:Selector Name="CreationClassName">CIM_ConcreteJob</a:Selector>
+            <a:Selector Name="Name">job-1234</a:Selector>
+          </a:SelectorSet>
+        </a:ReferenceParameters>
+      </p:Job>
+    </p:RequestPowerStateChange_OUTPUT>
+  </s:Body>
+</s:Envelope>"#;
+        let parsed = parse_power_change_response(xml);
+        assert!(parsed.is_ok(), "power change response: {:?}", parsed);
+        if let Ok((rv, job_id)) = parsed {
+            assert_eq!(rv, 0);
+            assert_eq!(job_id.as_deref(), Some("job-1234"));
+        }
     }
 
     #[test]

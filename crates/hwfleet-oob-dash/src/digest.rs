@@ -210,8 +210,13 @@ fn strip_digest_scheme(header: &str) -> Option<&str> {
     let mut start = 0;
     loop {
         let rest = header[start..].trim_start();
-        if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case("digest") {
-            let after = &rest[6..];
+        // `get` keeps the slice on a char boundary: controller-supplied header values
+        // are untrusted, and a multi-byte char at the front would panic a plain `[..6]`.
+        if rest
+            .get(..6)
+            .is_some_and(|token| token.eq_ignore_ascii_case("digest"))
+            && let Some(after) = rest.get(6..)
+        {
             if after.is_empty() {
                 return Some("");
             }
@@ -353,6 +358,10 @@ mod tests {
             assert_eq!(challenge.realm, "evo");
             assert_eq!(challenge.nonce, "n1");
         }
+
+        // A multi-byte leading character must not panic the byte-slice search.
+        let challenge = DigestChallenge::parse_headers([r#"🙂 Digest realm="x", nonce="n""#]);
+        assert!(challenge.is_err());
 
         let challenge = DigestChallenge::parse_headers(["Digest\trealm=\"t\", nonce=\"n2\""]);
         assert!(challenge.is_ok(), "tab-separated scheme: {:?}", challenge);

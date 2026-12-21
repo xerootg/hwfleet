@@ -183,6 +183,12 @@ impl DashClient {
         // items are returned instead of an empty result.
         let first_page = xml::parse_pull_response(&enum_resp)?;
         let Some(mut context) = first_page.next_context else {
+            if first_page.items.len() > MAX_PULL_ITEMS {
+                return Err(DashError::PullLimitExceeded {
+                    resource: cim_class.to_owned(),
+                    limit: MAX_PULL_ITEMS,
+                });
+            }
             return Ok(first_page.items);
         };
 
