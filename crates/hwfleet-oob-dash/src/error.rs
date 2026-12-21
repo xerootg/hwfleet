@@ -14,11 +14,9 @@ pub enum DashError {
         reason: &'static str,
     },
 
-    /// Transport or TLS error from `reqwest`.
-    ///
-    /// Boxed to keep `Result<_, DashError>` compact.
-    #[error("HTTP transport error: {0}")]
-    Http(Box<reqwest::Error>),
+    /// Transport or TLS error from the HTTP client.
+    #[error("WS-Man transport error: {0}")]
+    Transport(String),
 
     /// Controller returned an unexpected HTTP status code.
     #[error("DASH controller returned HTTP {status}: {detail}")]
@@ -82,10 +80,4 @@ pub enum DashError {
         /// Byte limit enforced by the client.
         limit: usize,
     },
-}
-
-impl From<reqwest::Error> for DashError {
-    fn from(err: reqwest::Error) -> Self {
-        Self::Http(Box::new(err))
-    }
 }
