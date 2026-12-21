@@ -1,0 +1,15 @@
+[package]
+name = "hwfleet-testkit"
+description = "Synthetic host trees and fixtures for hwfleet tests: no live hardware, no site identifiers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+hwfleet-model.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

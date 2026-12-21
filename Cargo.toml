@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/hwfleet-model",
+    "crates/hwfleet-efivar",
+    "crates/hwfleet-biosmap",
+    "crates/hwfleet-testkit",
     "crates/hwfleet-oob-core",
     "crates/hwfleet-oob-dash",
     "crates/hwfleet-oob",
@@ -27,6 +31,7 @@ unimplemented = "deny"
 dbg_macro = "deny"
 
 [workspace.dependencies]
+hwfleet-model = { path = "crates/hwfleet-model" }
 hwfleet-oob-core = { path = "crates/hwfleet-oob-core" }
 hwfleet-oob-dash = { path = "crates/hwfleet-oob-dash" }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
