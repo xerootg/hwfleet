@@ -619,14 +619,14 @@ pub fn parse_power_change_response(xml: &str) -> Result<(u32, Option<String>), D
                         // `<p:Job>1234</p:Job>`: the out parameter is the job id itself.
                         preferred_job.get_or_insert(text);
                     }
-                    Some("Selector") if in_job => {
+                    Some("Selector") if in_job && job_depth == 1 => {
                         if selector_prefers {
                             preferred_job.get_or_insert(text);
                         } else {
                             selector_fallback.get_or_insert(text);
                         }
                     }
-                    Some("VALUE" | "PROPERTY") if in_job => {
+                    Some("VALUE" | "PROPERTY") if in_job && job_depth == 1 => {
                         if property_prefers {
                             preferred_job.get_or_insert(text);
                         } else {
@@ -1046,6 +1046,34 @@ mod tests {
         if let Ok((rv, job_id)) = parsed {
             assert_eq!(rv, 0);
             assert_eq!(job_id, None);
+        }
+    }
+
+    #[test]
+    fn nested_job_selectors_cannot_hijack_the_id() {
+        // The spoofed selector inside the nested Job comes first and would win via
+        // `get_or_insert` if nested capture were allowed.
+        let xml = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:v="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/vendor">
+  <s:Body>
+    <p:RequestPowerStateChange_OUTPUT xmlns:p="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_PowerManagementService">
+      <p:ReturnValue>0</p:ReturnValue>
+      <p:Job>
+        <a:Address>https://192.0.2.10:664/wsman</a:Address>
+        <a:ReferenceParameters>
+          <v:Job>
+            <a:Selector Name="Name">spoof</a:Selector>
+          </v:Job>
+          <a:Selector Name="Name">job-1234</a:Selector>
+        </a:ReferenceParameters>
+      </p:Job>
+    </p:RequestPowerStateChange_OUTPUT>
+  </s:Body>
+</s:Envelope>"#;
+        let parsed = parse_power_change_response(xml);
+        assert!(parsed.is_ok(), "power change response: {:?}", parsed);
+        if let Ok((rv, job_id)) = parsed {
+            assert_eq!(rv, 0);
+            assert_eq!(job_id.as_deref(), Some("job-1234"));
         }
     }
 
