@@ -279,7 +279,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "power_control",
-            "description": "Request a power state change (on, graceful/soft/hard off, cycle, reset). Refused unless the target has allow_power_control enabled in configuration AND the call passes confirm=true. This changes real hardware power state.",
+            "description": "Request a power state change (on, graceful/soft/hard off, cycle, reset). Refused unless the target has allow_power_control enabled in configuration AND the call passes confirm=true. This changes real hardware power state. Delivery is at-least-once: if the HTTP response times out after the request reached the controller, the action may still complete — check power_state instead of retrying blindly.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

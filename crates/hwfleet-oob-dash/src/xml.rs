@@ -533,10 +533,19 @@ pub fn parse_power_change_response(xml: &str) -> Result<(u32, Option<String>), D
     let mut current_tag: Option<String> = None;
     let mut in_output = false;
     let mut return_value: Option<u32> = None;
+    // Inside the `Job` out parameter the identity text arrives in one of three shapes:
+    // an endpoint reference (`Selector` elements, plus `Address`/`EndpointReference`
+    // subtrees that must never be mistaken for the id), a DSP0227 embedded instance
+    // (`PROPERTY NAME="…"><VALUE>…`), or the id as the element's direct text. Identity
+    // text is kept separately from fallback text so an address or a leading non-identity
+    // property cannot win.
     let mut in_job = false;
-    let mut job_selector_prefers = false;
+    let mut in_endpoint = false;
+    let mut selector_prefers = false;
+    let mut property_prefers = false;
     let mut preferred_job: Option<String> = None;
-    let mut fallback_job: Option<String> = None;
+    let mut selector_fallback: Option<String> = None;
+    let mut other_fallback: Option<String> = None;
 
     loop {
         match reader.read_event() {
@@ -544,18 +553,25 @@ pub fn parse_power_change_response(xml: &str) -> Result<(u32, Option<String>), D
                 let local = local_name_string(e.local_name().into_inner());
                 // Scope value capture to the `RequestPowerStateChange_OUTPUT` body element
                 // so a controller echoing its request `SelectorSet` header cannot spoof
-                // the job id, and read the job id only from the `Job` out parameter: the
-                // first selector there is often a class selector, not the job identity.
+                // the job id.
                 if local == "RequestPowerStateChange_OUTPUT" {
                     in_output = true;
                 } else if in_output && local == "Job" {
                     in_job = true;
                     preferred_job = None;
+                } else if in_job && (local == "Address" || local == "EndpointReference") {
+                    in_endpoint = true;
                 } else if in_job && local == "Selector" {
                     // `<a:Selector Name="CreationClassName">…</a:Selector>` is a class
                     // selector; the job identity lives in the selector named after the
                     // instance key property.
-                    job_selector_prefers = e.attributes().any(|attr| {
+                    selector_prefers = e.attributes().any(|attr| {
+                        attr.is_ok_and(|attr| {
+                            matches!(attr.value.as_ref(), "Name" | "InstanceID" | "JobName")
+                        })
+                    });
+                } else if in_job && local == "PROPERTY" {
+                    property_prefers = e.attributes().any(|attr| {
                         attr.is_ok_and(|attr| {
                             matches!(attr.value.as_ref(), "Name" | "InstanceID" | "JobName")
                         })
@@ -569,7 +585,12 @@ pub fn parse_power_change_response(xml: &str) -> Result<(u32, Option<String>), D
                     in_output = false;
                 } else if local == "Job" {
                     in_job = false;
-                    job_selector_prefers = false;
+                } else if local == "Address" || local == "EndpointReference" {
+                    in_endpoint = false;
+                } else if local == "Selector" {
+                    selector_prefers = false;
+                } else if local == "PROPERTY" {
+                    property_prefers = false;
                 }
                 current_tag = None;
             }
@@ -589,19 +610,21 @@ pub fn parse_power_change_response(xml: &str) -> Result<(u32, Option<String>), D
                         preferred_job.get_or_insert(text);
                     }
                     Some("Selector") if in_job => {
-                        if job_selector_prefers {
+                        if selector_prefers {
                             preferred_job.get_or_insert(text);
                         } else {
-                            fallback_job.get_or_insert(text);
+                            selector_fallback.get_or_insert(text);
                         }
                     }
-                    _ if in_job => {
-                        // DSP0227 embedded-instance form: `<p:Job><INSTANCE
-                        // CLASSNAME="CIM_ConcreteJob"><PROPERTY NAME="Name"><VALUE>
-                        // job-123</VALUE>…`. The first text inside the out parameter is
-                        // the best fallback; the endpoint-reference form's selectors
-                        // already yield the preferred id above.
-                        fallback_job.get_or_insert(text);
+                    Some("VALUE" | "PROPERTY") if in_job => {
+                        if property_prefers {
+                            preferred_job.get_or_insert(text);
+                        } else {
+                            other_fallback.get_or_insert(text);
+                        }
+                    }
+                    _ if in_job && !in_endpoint => {
+                        other_fallback.get_or_insert(text);
                     }
                     _ => {}
                 }
@@ -615,7 +638,7 @@ pub fn parse_power_change_response(xml: &str) -> Result<(u32, Option<String>), D
     let rv = return_value.ok_or_else(|| {
         DashError::Xml("missing ReturnValue in RequestPowerStateChange_OUTPUT".to_owned())
     })?;
-    Ok((rv, preferred_job.or(fallback_job)))
+    Ok((rv, preferred_job.or(selector_fallback).or(other_fallback)))
 }
 
 /// Converts a `CIM_PowerManagementService` instance into [`PowerServiceRef`].
@@ -923,6 +946,56 @@ mod tests {
       <p:ReturnValue>0</p:ReturnValue>
       <p:Job>
         <INSTANCE CLASSNAME="CIM_ConcreteJob">
+          <PROPERTY NAME="Name"><VALUE>job-1234</VALUE></PROPERTY>
+        </INSTANCE>
+      </p:Job>
+    </p:RequestPowerStateChange_OUTPUT>
+  </s:Body>
+</s:Envelope>"#;
+        let parsed = parse_power_change_response(xml);
+        assert!(parsed.is_ok(), "power change response: {:?}", parsed);
+        if let Ok((rv, job_id)) = parsed {
+            assert_eq!(rv, 0);
+            assert_eq!(job_id.as_deref(), Some("job-1234"));
+        }
+    }
+
+    #[test]
+    fn prefers_selector_over_address_in_endpoint_reference_job() {
+        // The `Address` subtree is never job-id material; a selector keyed by a name
+        // outside the preferred set still beats any other text.
+        let xml = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing">
+  <s:Body>
+    <p:RequestPowerStateChange_OUTPUT xmlns:p="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_PowerManagementService">
+      <p:ReturnValue>0</p:ReturnValue>
+      <p:Job>
+        <a:Address>https://192.0.2.10:664/wsman</a:Address>
+        <a:ReferenceParameters>
+          <a:SelectorSet>
+            <a:Selector Name="JobID">job-5678</a:Selector>
+          </a:SelectorSet>
+        </a:ReferenceParameters>
+      </p:Job>
+    </p:RequestPowerStateChange_OUTPUT>
+  </s:Body>
+</s:Envelope>"#;
+        let parsed = parse_power_change_response(xml);
+        assert!(parsed.is_ok(), "power change response: {:?}", parsed);
+        if let Ok((rv, job_id)) = parsed {
+            assert_eq!(rv, 0);
+            assert_eq!(job_id.as_deref(), Some("job-5678"));
+        }
+    }
+
+    #[test]
+    fn embedded_instance_job_ignores_leading_non_identity_property() {
+        let xml = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
+  <s:Body>
+    <p:RequestPowerStateChange_OUTPUT xmlns:p="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_PowerManagementService">
+      <p:ReturnValue>0</p:ReturnValue>
+      <p:Job>
+        <INSTANCE CLASSNAME="CIM_ConcreteJob">
+          <PROPERTY NAME="JobStatus"><VALUE>Completed</VALUE></PROPERTY>
           <PROPERTY NAME="Name"><VALUE>job-1234</VALUE></PROPERTY>
         </INSTANCE>
       </p:Job>
