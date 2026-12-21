@@ -1,0 +1,30 @@
+[package]
+name = "hwfleet-oob"
+description = "Off-cluster out-of-band management service: authenticated MCP server, Prometheus exporter, and break-glass CLI for hwfleet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+hwfleet-oob-core.workspace = true
+hwfleet-oob-dash.workspace = true
+axum.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde-saphyr.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+hwfleet-oob-dash = { workspace = true, features = ["testkit"] }
+tempfile.workspace = true
+tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true

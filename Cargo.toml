@@ -1,0 +1,49 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hwfleet-oob-core",
+    "crates/hwfleet-oob-dash",
+    "crates/hwfleet-oob",
+]
+
+[workspace.package]
+edition = "2024"
+license = "AGPL-3.0-only"
+version = "0.1.0"
+repository = "https://github.com/xerootg/hwfleet"
+rust-version = "1.90"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[workspace.dependencies]
+hwfleet-oob-core = { path = "crates/hwfleet-oob-core" }
+hwfleet-oob-dash = { path = "crates/hwfleet-oob-dash" }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+clap = { version = "4.6", features = ["derive"] }
+http = "1.6"
+md-5 = "0.11.0"
+quick-xml = "0.42.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "charset"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
+sha2 = "0.11.3"
+subtle = "2.6.1"
+tempfile = "3.23"
+thiserror = "2.0"
+tokio = { version = "1.51", default-features = false, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["env-filter", "fmt", "json", "std"] }
+url = "2.5.9"
+uuid = { version = "1.29.3", features = ["v4"] }
