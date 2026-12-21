@@ -19,7 +19,11 @@ use crate::xml::{
 };
 
 const SOAP_CONTENT_TYPE: &str = "application/soap+xml;charset=UTF-8";
-const MAX_PULL_ITERATIONS: usize = 64;
+/// Safety bound on `Pull` calls: embedded controllers commonly return one item per
+/// `Pull` (Realtek does), so the bound must sit above any plausible instance count.
+const MAX_PULL_ITERATIONS: usize = 512;
+/// Safety bound on accumulated instances per enumeration.
+const MAX_PULL_ITEMS: usize = 256;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const PULL_BATCH_SIZE: u32 = 16;
 
@@ -48,6 +52,12 @@ impl DashEndpoint {
             return Err(DashError::InvalidEndpoint {
                 endpoint: raw.to_owned(),
                 reason: "URL must include a host",
+            });
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(DashError::InvalidEndpoint {
+                endpoint: raw.to_owned(),
+                reason: "URL must not embed credentials; pass them via the credential sources",
             });
         }
         if url.path().is_empty() || url.path() == "/" {
@@ -176,7 +186,7 @@ impl DashClient {
             return Ok(first_page.items);
         };
 
-        let mut all_items = Vec::new();
+        let mut all_items = first_page.items;
         for _ in 0..MAX_PULL_ITERATIONS {
             let pull_mid = Uuid::new_v4().to_string();
             let pull_body = xml::build_pull(
@@ -189,6 +199,12 @@ impl DashClient {
             let pull_resp = self.post_wsman(&pull_body).await?;
             let page = xml::parse_pull_response(&pull_resp)?;
             all_items.extend(page.items);
+            if all_items.len() > MAX_PULL_ITEMS {
+                return Err(DashError::PullLimitExceeded {
+                    resource: cim_class.to_owned(),
+                    limit: MAX_PULL_ITEMS,
+                });
+            }
             if page.end_of_sequence {
                 return Ok(all_items);
             }
@@ -395,9 +411,7 @@ impl DashClient {
 
         let body = read_bounded_body(response, MAX_RESPONSE_BYTES).await?;
         if !status.is_success() {
-            if xml::check_soap_fault(&body).is_err() {
-                xml::check_soap_fault(&body)?;
-            }
+            xml::check_soap_fault(&body)?;
             let detail = body.chars().take(240).collect();
             return Err(DashError::HttpStatus {
                 status: status.as_u16(),
@@ -513,6 +527,22 @@ mod tests {
         let after = client.power_status().await?;
         assert_eq!(after.power_state, PowerState::OffHard);
         assert_eq!(server.recorded_power_actions().await, vec![6]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn client_collects_inline_items_from_enumerate_with_context() -> TestResult {
+        let (server, client) = test_client("operator", "test-secret").await?;
+        server.set_inline_enumerate(true).await;
+
+        let inv = client.hardware_inventory().await?;
+        assert_eq!(inv.memory.len(), 2);
+        assert_eq!(inv.sensors.len(), 2);
+        assert_eq!(inv.fans.len(), 2);
+        assert!(inv.bios.is_some());
+
+        let power = client.power_status().await?;
+        assert_eq!(power.power_state, PowerState::On);
         Ok(())
     }
 }

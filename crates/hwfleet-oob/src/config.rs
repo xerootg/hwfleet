@@ -141,6 +141,9 @@ pub struct OobConfig {
     /// Listen address for the MCP and health endpoints.
     pub listen: SocketAddr,
     /// Listen address for the Prometheus `/metrics` endpoint.
+    ///
+    /// `/metrics` is served without authentication (Prometheus scrape convention);
+    /// restrict this endpoint at the network layer.
     pub metrics_listen: SocketAddr,
     /// Background scrape interval.
     pub scrape_interval: Duration,
@@ -380,6 +383,25 @@ mod tests {
             "      username_env: NODE_A_DASH_USER\n      password_env: NODE_A_DASH_PASS",
         )?;
         expect_config_err(OobConfig::validate(file), "NODE_A_DASH_USER is not set")
+    }
+
+    #[test]
+    fn rejects_both_env_and_file_for_auth_token() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let user_path = dir.path().join("user");
+        let pass_path = dir.path().join("pass");
+        std::fs::write(&user_path, "operator")?;
+        std::fs::write(&pass_path, "test-secret")?;
+        let file = file_config(
+            "127.0.0.1:8080",
+            "auth:\n  token_env: HWFLEET_OOB_AUTH_TOKEN\n  token_file: /run/secrets/hwfleet-oob-token\n",
+            &format!(
+                "      username_file: {}\n      password_file: {}",
+                user_path.display(),
+                pass_path.display()
+            ),
+        )?;
+        expect_config_err(OobConfig::validate(file), "auth sets both token_env")
     }
 
     #[test]

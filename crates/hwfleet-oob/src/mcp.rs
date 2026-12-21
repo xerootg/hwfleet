@@ -31,6 +31,9 @@ use crate::error::ServiceError;
 use crate::metrics::{ActionOutcome, Metrics};
 use crate::service::OobService;
 
+/// Maximum JSON-RPC batch size accepted on `POST /mcp`.
+const MAX_BATCH_MESSAGES: usize = 32;
+
 /// Shared state for the MCP router.
 #[derive(Debug, Clone)]
 pub struct McpState {
@@ -61,6 +64,13 @@ async fn post_mcp(State(state): State<McpState>, headers: HeaderMap, body: Bytes
     };
     match parsed {
         Value::Array(messages) => {
+            // Bound batch fan-out: each `tools/call` performs a serial controller request.
+            if messages.len() > MAX_BATCH_MESSAGES {
+                return plain_status(
+                    StatusCode::BAD_REQUEST,
+                    format!("batch exceeds {MAX_BATCH_MESSAGES} messages"),
+                );
+            }
             let mut responses = Vec::new();
             for message in messages {
                 if let Some(resp) = dispatch_message(&state, message).await {
@@ -796,6 +806,19 @@ targets:
         .await?;
         assert_eq!(status, StatusCode::ACCEPTED);
         assert!(body.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mcp_rejects_oversized_batches() -> TestResult {
+        let (_server, state) = test_state(false).await?;
+        let router = mcp_router(state);
+        let batch: Vec<Value> = (0..=32)
+            .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "ping"}))
+            .collect();
+        let (status, body) = dispatch(&router, Value::Array(batch)).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("batch exceeds"), "body: {body}");
         Ok(())
     }
 }

@@ -531,20 +531,35 @@ pub fn parse_power_change_response(xml: &str) -> Result<(u32, Option<String>), D
     check_soap_fault(xml)?;
     let mut reader = Reader::from_str(xml);
     let mut current_tag: Option<String> = None;
+    let mut in_output = false;
     let mut return_value: Option<u32> = None;
     let mut job_id: Option<String> = None;
 
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                current_tag = Some(local_name_string(e.local_name().into_inner()));
+                let local = local_name_string(e.local_name().into_inner());
+                // Scope value capture to the `RequestPowerStateChange_OUTPUT` body element
+                // so a controller echoing its request `SelectorSet` header cannot spoof
+                // the job id.
+                if local == "RequestPowerStateChange_OUTPUT" {
+                    in_output = true;
+                }
+                current_tag = Some(local);
             }
-            Ok(Event::End(_)) => {
+            Ok(Event::End(e)) => {
+                let local = local_name_string(e.local_name().into_inner());
+                if local == "RequestPowerStateChange_OUTPUT" {
+                    in_output = false;
+                }
                 current_tag = None;
             }
             Ok(Event::Text(t)) => {
                 let text = t.xml_content(XmlVersion::Implicit1_0).trim().to_owned();
                 if text.is_empty() {
+                    continue;
+                }
+                if !in_output {
                     continue;
                 }
                 match current_tag.as_deref() {

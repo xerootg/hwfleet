@@ -31,6 +31,9 @@ struct FakeState {
     power_state: u16,
     recorded_power_actions: Vec<u16>,
     fail_requests: bool,
+    /// Delivers each enumeration's full item set inline in the `EnumerateResponse`
+    /// (with an `EnumerationContext`, and empty `Pull` pages) instead of paginating.
+    inline_enumerate: bool,
     enum_cursor: HashMap<String, (String, usize)>,
     next_ctx_id: u64,
 }
@@ -57,6 +60,7 @@ impl FakeDashServer {
             power_state: 2, // CIM On
             recorded_power_actions: Vec::new(),
             fail_requests: false,
+            inline_enumerate: false,
             enum_cursor: HashMap::new(),
             next_ctx_id: 1,
         }));
@@ -96,6 +100,12 @@ impl FakeDashServer {
     /// Toggles simulated HTTP 500 controller failures.
     pub async fn set_fail_requests(&self, fail: bool) {
         self.state.lock().await.fail_requests = fail;
+    }
+
+    /// Switches enumerations to the one-shot-with-context form: full item set inline in
+    /// the `EnumerateResponse`, then empty `Pull` pages to `EndOfSequence`.
+    pub async fn set_inline_enumerate(&self, inline: bool) {
+        self.state.lock().await.inline_enumerate = inline;
     }
 }
 
@@ -322,7 +332,16 @@ fn handle_soap(state: &mut FakeState, addr: SocketAddr, body: &str) -> String {
         let cim_class = extract_cim_class(body).unwrap_or_default();
         let ctx_id = format!("FAKE-CTX-{}", state.next_ctx_id);
         state.next_ctx_id += 1;
-        state.enum_cursor.insert(ctx_id.clone(), (cim_class, 0));
+        state
+            .enum_cursor
+            .insert(ctx_id.clone(), (cim_class.clone(), 0));
+        if state.inline_enumerate {
+            let items = synthetic_items(&cim_class, addr, state.power_state);
+            let item_xml = items.join("");
+            return format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:wsen="http://schemas.xmlsoap.org/ws/2004/09/enumeration"><s:Header/><s:Body><wsen:EnumerateResponse><wsen:EnumerationContext>{ctx_id}</wsen:EnumerationContext><wsen:Items>{item_xml}</wsen:Items></wsen:EnumerateResponse></s:Body></s:Envelope>"#
+            );
+        }
         return format!(
             r#"<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:wsen="http://schemas.xmlsoap.org/ws/2004/09/enumeration"><s:Header/><s:Body><wsen:EnumerateResponse><wsen:EnumerationContext>{ctx_id}</wsen:EnumerationContext></wsen:EnumerateResponse></s:Body></s:Envelope>"#
         );
@@ -333,6 +352,9 @@ fn handle_soap(state: &mut FakeState, addr: SocketAddr, body: &str) -> String {
             .unwrap_or_default()
             .trim()
             .to_owned();
+        if state.inline_enumerate {
+            return r#"<?xml version="1.0" encoding="UTF-8"?><s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:wsen="http://schemas.xmlsoap.org/ws/2004/09/enumeration"><s:Header/><s:Body><wsen:PullResponse><wsen:Items/><wsen:EndOfSequence/></wsen:PullResponse></s:Body></s:Envelope>"#.to_owned();
+        }
         if let Some((cim_class, idx)) = state.enum_cursor.remove(&ctx_id) {
             let items = synthetic_items(&cim_class, addr, state.power_state);
             if idx < items.len() {

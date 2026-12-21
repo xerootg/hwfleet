@@ -200,13 +200,26 @@ impl DigestChallenge {
     }
 }
 
+/// Strips the `Digest` scheme token and returns the challenge parameter text.
+///
+/// RFC 7235 allows several challenge schemes in one `WWW-Authenticate` value joined
+/// with commas (e.g. `Negotiate, Digest realm="..."`), so the token is located rather
+/// than only matched at the start. The token must be followed by whitespace, or be
+/// the entire value.
 fn strip_digest_scheme(header: &str) -> Option<&str> {
-    let trimmed = header.trim_start();
-    let prefix = trimmed.get(..7)?;
-    if prefix.eq_ignore_ascii_case("digest ") {
-        Some(trimmed[7..].trim_start())
-    } else {
-        None
+    let mut start = 0;
+    loop {
+        let rest = header[start..].trim_start();
+        if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case("digest") {
+            let after = &rest[6..];
+            if after.is_empty() {
+                return Some("");
+            }
+            if after.starts_with([' ', '\t']) {
+                return Some(after.trim_start());
+            }
+        }
+        start += header[start..].find(',')? + 1;
     }
 }
 
@@ -329,6 +342,68 @@ mod tests {
         if let Ok(challenge) = challenge {
             assert_eq!(challenge.realm, "réalm");
         }
+    }
+
+    #[test]
+    fn finds_digest_in_combined_and_tab_separated_headers() {
+        let combined = r#"Negotiate, Digest realm="evo", nonce="n1""#;
+        let challenge = DigestChallenge::parse_headers([combined]);
+        assert!(challenge.is_ok(), "combined header: {:?}", challenge);
+        if let Ok(challenge) = challenge {
+            assert_eq!(challenge.realm, "evo");
+            assert_eq!(challenge.nonce, "n1");
+        }
+
+        let challenge = DigestChallenge::parse_headers(["Digest\trealm=\"t\", nonce=\"n2\""]);
+        assert!(challenge.is_ok(), "tab-separated scheme: {:?}", challenge);
+        if let Ok(challenge) = challenge {
+            assert_eq!(challenge.realm, "t");
+            assert_eq!(challenge.nonce, "n2");
+        }
+    }
+
+    #[test]
+    fn derives_sess_ha1_from_base_ha1_nonce_and_cnonce() -> Result<(), Box<dyn std::error::Error>> {
+        // RFC 2831 section 3: the -sess HA1 is H(H(a1):nonce:cnonce). Recompute the
+        // expected value from the hash primitives directly.
+        let nonce = "dcd98b7102dd2f0e8b11d0f600bfb0c093";
+        let cnonce = "0a4f113b";
+        for (algorithm, header_name) in [
+            (DigestAlgorithm::Md5Sess, "MD5-sess"),
+            (DigestAlgorithm::Sha256Sess, "SHA-256-sess"),
+        ] {
+            let challenge = DigestChallenge {
+                realm: "testrealm@host.com".to_owned(),
+                nonce: nonce.to_owned(),
+                qop: Some("auth".to_owned()),
+                opaque: None,
+                algorithm,
+                algorithm_explicit: true,
+            };
+            let base_ha1 = algorithm.hash_hex("Mufasa:testrealm@host.com:Circle Of Life");
+            let expected_ha1 = algorithm.hash_hex(&format!("{base_ha1}:{nonce}:{cnonce}"));
+            let header = challenge.authorization_header(
+                "GET",
+                "/dir/index.html",
+                "Mufasa",
+                "Circle Of Life",
+                1,
+                cnonce,
+            )?;
+            let expected_response = algorithm.hash_hex(&format!(
+                "{expected_ha1}:{nonce}:00000001:{cnonce}:auth:{}",
+                algorithm.hash_hex("GET:/dir/index.html")
+            ));
+            assert!(
+                header.contains(&format!("algorithm={header_name}")),
+                "header: {header}"
+            );
+            assert!(
+                header.contains(&format!("response=\"{expected_response}\"")),
+                "header: {header}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

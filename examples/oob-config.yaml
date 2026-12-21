@@ -3,6 +3,8 @@
 # never embedded inline in configuration.
 
 listen: "0.0.0.0:8080"
+# The /metrics endpoint is unauthenticated (Prometheus scrape convention);
+# restrict metrics_listen at the network layer.
 metrics_listen: "0.0.0.0:9090"
 scrape_interval_secs: 60
 request_timeout_secs: 15
