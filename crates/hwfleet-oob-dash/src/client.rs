@@ -96,7 +96,9 @@ impl DashEndpoint {
         self.timeout
     }
 
-    fn request_uri(&self) -> String {
+    /// Request target (path plus query) used for both the HTTP request line and
+    /// the digest URI signature.
+    pub(crate) fn request_uri(&self) -> String {
         match self.url.query() {
             Some(q) => format!("{}?{q}", self.url.path()),
             None => self.url.path().to_owned(),
@@ -404,7 +406,7 @@ impl DashClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testkit::FakeDashServer;
+    use crate::testkit::{FakeDashServer, Framing};
     use hwfleet_oob_core::{
         PowerAction, PowerPolicy, PowerRequest, PowerState, SafetyGuard, TargetName,
     };
@@ -501,6 +503,38 @@ mod tests {
 
         let power = client.power_status().await?;
         assert_eq!(power.power_state, PowerState::On);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn client_reads_chunked_and_eof_framed_responses() -> TestResult {
+        for framing in [Framing::Chunked, Framing::EofFramed] {
+            let (server, client) = test_client("operator", "test-secret").await?;
+            server.set_framing(framing).await;
+            let id = client.identify().await?;
+            assert_eq!(id.product_vendor, "SyntheticDASH", "framing {framing:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn client_reassembles_split_writes() -> TestResult {
+        let (server, client) = test_client("operator", "test-secret").await?;
+        server.set_split_writes(true).await;
+        let id = client.identify().await?;
+        assert_eq!(id.product_vendor, "SyntheticDASH");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn client_rejects_premature_close_mid_body() -> TestResult {
+        let (server, client) = test_client("operator", "test-secret").await?;
+        server.set_truncate_body(true).await;
+        let res = client.identify().await;
+        assert!(
+            matches!(res, Err(DashError::Transport(_))),
+            "expected transport error on truncated body, got {res:?}"
+        );
         Ok(())
     }
 }

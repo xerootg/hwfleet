@@ -34,8 +34,26 @@ struct FakeState {
     /// Delivers each enumeration's full item set inline in the `EnumerateResponse`
     /// (with an `EnumerationContext`, and empty `Pull` pages) instead of paginating.
     inline_enumerate: bool,
+    /// How the response body is framed on the wire.
+    framing: Framing,
+    /// Writes the response in two chunks with a pause between them, so the client
+    /// must reassemble reads across buffer boundaries.
+    split_writes: bool,
+    /// Closes the connection after only half of the promised body bytes.
+    truncate_body: bool,
     enum_cursor: HashMap<String, (String, usize)>,
     next_ctx_id: u64,
+}
+
+/// How the fake server frames its response body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Framing {
+    /// `Content-Length` plus `Connection: close`.
+    ContentLength,
+    /// `Transfer-Encoding: chunked`, `Connection: close`.
+    Chunked,
+    /// No length framing at all: the body runs to EOF.
+    EofFramed,
 }
 
 /// Running loopback fake WS-Man server shut down cleanly on [`Drop`].
@@ -61,6 +79,9 @@ impl FakeDashServer {
             recorded_power_actions: Vec::new(),
             fail_requests: false,
             inline_enumerate: false,
+            framing: Framing::ContentLength,
+            split_writes: false,
+            truncate_body: false,
             enum_cursor: HashMap::new(),
             next_ctx_id: 1,
         }));
@@ -106,6 +127,21 @@ impl FakeDashServer {
     /// the `EnumerateResponse`, then empty `Pull` pages to `EndOfSequence`.
     pub async fn set_inline_enumerate(&self, inline: bool) {
         self.state.lock().await.inline_enumerate = inline;
+    }
+
+    /// Switches the response body framing.
+    pub async fn set_framing(&self, framing: Framing) {
+        self.state.lock().await.framing = framing;
+    }
+
+    /// Writes each response in two chunks across a pause.
+    pub async fn set_split_writes(&self, split: bool) {
+        self.state.lock().await.split_writes = split;
+    }
+
+    /// Closes the connection after half of the promised body bytes.
+    pub async fn set_truncate_body(&self, truncate: bool) {
+        self.state.lock().await.truncate_body = truncate;
     }
 }
 
@@ -198,17 +234,50 @@ async fn handle_connection(
         }
     };
 
-    let mut resp = format!("{status_line}\r\n");
-    for h in extra_headers {
-        resp.push_str(&h);
-        resp.push_str("\r\n");
-    }
-    resp.push_str("Content-Type: application/soap+xml;charset=UTF-8\r\n");
-    resp.push_str(&format!("Content-Length: {}\r\n", resp_body.len()));
-    resp.push_str("Connection: close\r\n\r\n");
-    resp.push_str(&resp_body);
+    let (framing, split_writes, truncate_body) = {
+        let guard = state.lock().await;
+        (guard.framing, guard.split_writes, guard.truncate_body)
+    };
 
-    stream.write_all(resp.as_bytes()).await?;
+    let mut head = format!("{status_line}\r\n");
+    for h in extra_headers {
+        head.push_str(&h);
+        head.push_str("\r\n");
+    }
+    head.push_str("Content-Type: application/soap+xml;charset=UTF-8\r\n");
+    let body = match framing {
+        Framing::ContentLength => {
+            head.push_str(&format!("Content-Length: {}\r\n", resp_body.len()));
+            resp_body
+        }
+        Framing::Chunked => {
+            head.push_str("Transfer-Encoding: chunked\r\n");
+            let chunk = format!("{:x}\r\n{}\r\n", resp_body.len(), resp_body);
+            format!("{chunk}0\r\n\r\n")
+        }
+        Framing::EofFramed => resp_body,
+    };
+    head.push_str("Connection: close\r\n\r\n");
+
+    let body_bytes = body.as_bytes();
+    let body_out: &[u8] = if truncate_body && framing == Framing::ContentLength {
+        // Promise the full body in the header but send only half of it.
+        &body_bytes[..body_bytes.len() / 2]
+    } else {
+        body_bytes
+    };
+
+    if split_writes {
+        let split = head.len() / 2;
+        stream.write_all(&head.as_bytes()[..split]).await?;
+        stream.flush().await?;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        stream.write_all(&head.as_bytes()[split..]).await?;
+        stream.write_all(body_out).await?;
+    } else {
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(body_out).await?;
+    }
     stream.shutdown().await?;
     Ok(())
 }
