@@ -540,7 +540,7 @@ pub fn parse_power_change_response(xml: &str) -> Result<(u32, Option<String>), D
     // text is kept separately from fallback text so an address or a leading non-identity
     // property cannot win.
     let mut in_job = false;
-    let mut in_endpoint = false;
+    let mut endpoint_depth = 0usize;
     let mut selector_prefers = false;
     let mut property_prefers = false;
     let mut preferred_job: Option<String> = None;
@@ -559,8 +559,8 @@ pub fn parse_power_change_response(xml: &str) -> Result<(u32, Option<String>), D
                 } else if in_output && local == "Job" {
                     in_job = true;
                     preferred_job = None;
-                } else if in_job && (local == "Address" || local == "EndpointReference") {
-                    in_endpoint = true;
+                } else if in_job && is_endpoint_structure(&local) {
+                    endpoint_depth += 1;
                 } else if in_job && local == "Selector" {
                     // `<a:Selector Name="CreationClassName">…</a:Selector>` is a class
                     // selector; the job identity lives in the selector named after the
@@ -585,8 +585,8 @@ pub fn parse_power_change_response(xml: &str) -> Result<(u32, Option<String>), D
                     in_output = false;
                 } else if local == "Job" {
                     in_job = false;
-                } else if local == "Address" || local == "EndpointReference" {
-                    in_endpoint = false;
+                } else if endpoint_depth > 0 && is_endpoint_structure(&local) {
+                    endpoint_depth -= 1;
                 } else if local == "Selector" {
                     selector_prefers = false;
                 } else if local == "PROPERTY" {
@@ -623,7 +623,7 @@ pub fn parse_power_change_response(xml: &str) -> Result<(u32, Option<String>), D
                             other_fallback.get_or_insert(text);
                         }
                     }
-                    _ if in_job && !in_endpoint => {
+                    _ if in_job && endpoint_depth == 0 => {
                         other_fallback.get_or_insert(text);
                     }
                     _ => {}
@@ -639,6 +639,12 @@ pub fn parse_power_change_response(xml: &str) -> Result<(u32, Option<String>), D
         DashError::Xml("missing ReturnValue in RequestPowerStateChange_OUTPUT".to_owned())
     })?;
     Ok((rv, preferred_job.or(selector_fallback).or(other_fallback)))
+}
+
+/// Elements of a WS-Addressing endpoint reference: their text is addressing
+/// metadata, never the job identity.
+fn is_endpoint_structure(local: &str) -> bool {
+    matches!(local, "Address" | "EndpointReference" | "ResourceURI")
 }
 
 /// Converts a `CIM_PowerManagementService` instance into [`PowerServiceRef`].
@@ -1007,6 +1013,47 @@ mod tests {
         if let Ok((rv, job_id)) = parsed {
             assert_eq!(rv, 0);
             assert_eq!(job_id.as_deref(), Some("job-1234"));
+        }
+    }
+
+    #[test]
+    fn endpoint_reference_resource_uri_is_not_a_job_id() {
+        let xml = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing">
+  <s:Body>
+    <p:RequestPowerStateChange_OUTPUT xmlns:p="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_PowerManagementService">
+      <p:ReturnValue>0</p:ReturnValue>
+      <p:Job>
+        <a:Address>https://192.0.2.10:664/wsman</a:Address>
+        <a:ReferenceParameters>
+          <a:ResourceURI>http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_ConcreteJob</a:ResourceURI>
+        </a:ReferenceParameters>
+      </p:Job>
+    </p:RequestPowerStateChange_OUTPUT>
+  </s:Body>
+</s:Envelope>"#;
+        let parsed = parse_power_change_response(xml);
+        assert!(parsed.is_ok(), "power change response: {:?}", parsed);
+        if let Ok((rv, job_id)) = parsed {
+            assert_eq!(rv, 0);
+            assert_eq!(job_id, None);
+        }
+    }
+
+    #[test]
+    fn parses_direct_text_job_out_parameter() {
+        let xml = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
+  <s:Body>
+    <p:RequestPowerStateChange_OUTPUT xmlns:p="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_PowerManagementService">
+      <p:ReturnValue>0</p:ReturnValue>
+      <p:Job>job-9999</p:Job>
+    </p:RequestPowerStateChange_OUTPUT>
+  </s:Body>
+</s:Envelope>"#;
+        let parsed = parse_power_change_response(xml);
+        assert!(parsed.is_ok(), "power change response: {:?}", parsed);
+        if let Ok((rv, job_id)) = parsed {
+            assert_eq!(rv, 0);
+            assert_eq!(job_id.as_deref(), Some("job-9999"));
         }
     }
 
