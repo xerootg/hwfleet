@@ -540,6 +540,7 @@ pub fn parse_power_change_response(xml: &str) -> Result<(u32, Option<String>), D
     // text is kept separately from fallback text so an address or a leading non-identity
     // property cannot win.
     let mut in_job = false;
+    let mut job_depth = 0usize;
     let mut endpoint_depth = 0usize;
     let mut selector_prefers = false;
     let mut property_prefers = false;
@@ -557,8 +558,14 @@ pub fn parse_power_change_response(xml: &str) -> Result<(u32, Option<String>), D
                 if local == "RequestPowerStateChange_OUTPUT" {
                     in_output = true;
                 } else if in_output && local == "Job" {
-                    in_job = true;
-                    preferred_job = None;
+                    // Only the outermost `Job` element is the out parameter; a nested
+                    // `Job` (possible in the free-form endpoint-reference payload) is
+                    // not allowed to reset or hijack the capture.
+                    job_depth += 1;
+                    if job_depth == 1 {
+                        in_job = true;
+                        preferred_job = None;
+                    }
                 } else if in_job && is_endpoint_structure(&local) {
                     endpoint_depth += 1;
                 } else if in_job && local == "Selector" {
@@ -583,8 +590,11 @@ pub fn parse_power_change_response(xml: &str) -> Result<(u32, Option<String>), D
                 let local = local_name_string(e.local_name().into_inner());
                 if local == "RequestPowerStateChange_OUTPUT" {
                     in_output = false;
-                } else if local == "Job" {
-                    in_job = false;
+                } else if local == "Job" && job_depth > 0 {
+                    job_depth -= 1;
+                    if job_depth == 0 {
+                        in_job = false;
+                    }
                 } else if endpoint_depth > 0 && is_endpoint_structure(&local) {
                     endpoint_depth -= 1;
                 } else if local == "Selector" {
@@ -605,7 +615,7 @@ pub fn parse_power_change_response(xml: &str) -> Result<(u32, Option<String>), D
                             DashError::Xml(format!("invalid ReturnValue integer {text:?}"))
                         })?);
                     }
-                    Some("Job") if in_job => {
+                    Some("Job") if in_job && job_depth == 1 => {
                         // `<p:Job>1234</p:Job>`: the out parameter is the job id itself.
                         preferred_job.get_or_insert(text);
                     }
@@ -623,7 +633,7 @@ pub fn parse_power_change_response(xml: &str) -> Result<(u32, Option<String>), D
                             other_fallback.get_or_insert(text);
                         }
                     }
-                    _ if in_job && endpoint_depth == 0 => {
+                    _ if in_job && job_depth == 1 && endpoint_depth == 0 => {
                         other_fallback.get_or_insert(text);
                     }
                     _ => {}
@@ -1036,6 +1046,30 @@ mod tests {
         if let Ok((rv, job_id)) = parsed {
             assert_eq!(rv, 0);
             assert_eq!(job_id, None);
+        }
+    }
+
+    #[test]
+    fn nested_job_element_inside_endpoint_payload_cannot_hijack_the_id() {
+        let xml = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:v="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/vendor">
+  <s:Body>
+    <p:RequestPowerStateChange_OUTPUT xmlns:p="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_PowerManagementService">
+      <p:ReturnValue>0</p:ReturnValue>
+      <p:Job>
+        <a:Address>https://192.0.2.10:664/wsman</a:Address>
+        <a:ReferenceParameters>
+          <a:Selector Name="Name">job-1234</a:Selector>
+          <v:Job>spoof</v:Job>
+        </a:ReferenceParameters>
+      </p:Job>
+    </p:RequestPowerStateChange_OUTPUT>
+  </s:Body>
+</s:Envelope>"#;
+        let parsed = parse_power_change_response(xml);
+        assert!(parsed.is_ok(), "power change response: {:?}", parsed);
+        if let Ok((rv, job_id)) = parsed {
+            assert_eq!(rv, 0);
+            assert_eq!(job_id.as_deref(), Some("job-1234"));
         }
     }
 
