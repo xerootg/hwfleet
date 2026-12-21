@@ -22,6 +22,8 @@ use openssl::ssl::{SslConnector, SslMethod, SslOptions, SslStream, SslVerifyMode
 use crate::error::DashError;
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Upper bound for any single socket timeout; the request deadline caps the rest.
+const READ_TIMEOUT_CAP: Duration = Duration::from_secs(30);
 
 /// One HTTP response from the controller.
 pub struct TransportResponse {
@@ -107,7 +109,7 @@ fn exchange(
                 continue;
             }
         };
-        match negotiate(scheme, host, tcp, tls_insecure) {
+        match negotiate(scheme, host, tcp, tls_insecure, deadline) {
             Ok(tls) => {
                 stream = Some(tls);
                 break;
@@ -157,6 +159,23 @@ impl Read for Stream {
     }
 }
 
+impl Stream {
+    /// Caps the socket read/write timeouts at the remaining request budget.
+    fn cap_timeouts(&self, timeout: Duration, deadline: Instant) -> Result<(), DashError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let socket_timeout = timeout.min(remaining);
+        let raw = match self {
+            Stream::Plain(s) => s,
+            Stream::Tls(s) => s.get_ref(),
+        };
+        raw.set_read_timeout(Some(socket_timeout))
+            .map_err(|err| DashError::Transport(format!("set read timeout: {err}")))?;
+        raw.set_write_timeout(Some(socket_timeout))
+            .map_err(|err| DashError::Transport(format!("set write timeout: {err}")))?;
+        Ok(())
+    }
+}
+
 impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
@@ -181,6 +200,7 @@ fn negotiate(
     host: &str,
     stream: TcpStream,
     tls_insecure: bool,
+    deadline: Instant,
 ) -> Result<Stream, DashError> {
     if scheme != "https" {
         return Ok(Stream::Plain(stream));
@@ -193,6 +213,15 @@ fn negotiate(
     if tls_insecure {
         connector.set_verify(SslVerifyMode::NONE);
     }
+    // The handshake is bounded by the socket timeouts, capped at the request deadline.
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let socket_timeout = READ_TIMEOUT_CAP.min(remaining);
+    stream
+        .set_read_timeout(Some(socket_timeout))
+        .map_err(|err| DashError::Transport(format!("set read timeout: {err}")))?;
+    stream
+        .set_write_timeout(Some(socket_timeout))
+        .map_err(|err| DashError::Transport(format!("set write timeout: {err}")))?;
     let tls = connector
         .build()
         .configure()
@@ -213,6 +242,7 @@ fn read_response(stream: &mut Stream, deadline: Instant) -> Result<TransportResp
             break pos;
         }
         check_deadline(deadline)?;
+        stream.cap_timeouts(READ_TIMEOUT_CAP, deadline)?;
         let n = stream
             .read(&mut chunk)
             .map_err(|err| DashError::Transport(format!("read headers: {err}")))?;
@@ -246,6 +276,7 @@ fn read_response(stream: &mut Stream, deadline: Instant) -> Result<TransportResp
                 }
                 Err(ChunkedError::Incomplete) => {
                     check_deadline(deadline)?;
+                    stream.cap_timeouts(READ_TIMEOUT_CAP, deadline)?;
                     let n = stream
                         .read(&mut chunk)
                         .map_err(|err| DashError::Transport(format!("read body: {err}")))?;
@@ -276,6 +307,7 @@ fn read_response(stream: &mut Stream, deadline: Instant) -> Result<TransportResp
         }
         while body.len() < len {
             check_deadline(deadline)?;
+            stream.cap_timeouts(READ_TIMEOUT_CAP, deadline)?;
             let n = stream
                 .read(&mut chunk)
                 .map_err(|err| DashError::Transport(format!("read body: {err}")))?;
@@ -294,6 +326,7 @@ fn read_response(stream: &mut Stream, deadline: Instant) -> Result<TransportResp
         // No length framing: read until the server closes the connection.
         loop {
             check_deadline(deadline)?;
+            stream.cap_timeouts(READ_TIMEOUT_CAP, deadline)?;
             let n = stream
                 .read(&mut chunk)
                 .map_err(|err| DashError::Transport(format!("read body: {err}")))?;
