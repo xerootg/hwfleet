@@ -595,6 +595,14 @@ pub fn parse_power_change_response(xml: &str) -> Result<(u32, Option<String>), D
                             fallback_job.get_or_insert(text);
                         }
                     }
+                    _ if in_job => {
+                        // DSP0227 embedded-instance form: `<p:Job><INSTANCE
+                        // CLASSNAME="CIM_ConcreteJob"><PROPERTY NAME="Name"><VALUE>
+                        // job-123</VALUE>…`. The first text inside the out parameter is
+                        // the best fallback; the endpoint-reference form's selectors
+                        // already yield the preferred id above.
+                        fallback_job.get_or_insert(text);
+                    }
                     _ => {}
                 }
             }
@@ -905,6 +913,28 @@ mod tests {
         assert!(xml.contains("<p:PowerState>12</p:PowerState>"));
         assert!(xml.contains("PWRMgmt:1"));
         assert!(xml.contains("RequestPowerStateChange"));
+    }
+
+    #[test]
+    fn parses_power_change_output_with_embedded_instance_job() {
+        let xml = r#"<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
+  <s:Body>
+    <p:RequestPowerStateChange_OUTPUT xmlns:p="http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_PowerManagementService">
+      <p:ReturnValue>0</p:ReturnValue>
+      <p:Job>
+        <INSTANCE CLASSNAME="CIM_ConcreteJob">
+          <PROPERTY NAME="Name"><VALUE>job-1234</VALUE></PROPERTY>
+        </INSTANCE>
+      </p:Job>
+    </p:RequestPowerStateChange_OUTPUT>
+  </s:Body>
+</s:Envelope>"#;
+        let parsed = parse_power_change_response(xml);
+        assert!(parsed.is_ok(), "power change response: {:?}", parsed);
+        if let Ok((rv, job_id)) = parsed {
+            assert_eq!(rv, 0);
+            assert_eq!(job_id.as_deref(), Some("job-1234"));
+        }
     }
 
     #[test]

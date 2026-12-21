@@ -68,30 +68,43 @@ async fn post_mcp(State(state): State<McpState>, headers: HeaderMap, body: Bytes
     match parsed {
         Value::Array(messages) => {
             // Bound batch fan-out: each `tools/call` performs a serial controller request,
-            // so one batch could otherwise hold the connection for minutes.
+            // so one batch could otherwise hold the connection for minutes. Dispatch runs
+            // in a spawned task so a timeout cannot cancel it mid-await: a power action
+            // whose controller request was already sent must still record its audit log
+            // entry and metric.
             if messages.len() > MAX_BATCH_MESSAGES {
                 return plain_status(
                     StatusCode::BAD_REQUEST,
                     format!("batch exceeds {MAX_BATCH_MESSAGES} messages"),
                 );
             }
-            let mut responses = Vec::new();
-            let dispatch_all = async {
-                for message in messages {
-                    if let Some(resp) = dispatch_message(&state, message).await {
-                        responses.push(resp);
+            let dispatch_task = tokio::spawn({
+                let state = state.clone();
+                async move {
+                    let mut responses = Vec::new();
+                    for message in messages {
+                        if let Some(resp) = dispatch_message(&state, message).await {
+                            responses.push(resp);
+                        }
                     }
+                    responses
+                }
+            });
+            let responses = match tokio::time::timeout(MAX_BATCH_TIME, dispatch_task).await {
+                Ok(Ok(responses)) => responses,
+                Ok(Err(_)) => {
+                    return plain_status(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "batch dispatch failed",
+                    );
+                }
+                Err(_) => {
+                    return plain_status(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        format!("batch exceeded {MAX_BATCH_TIME:?}"),
+                    );
                 }
             };
-            if tokio::time::timeout(MAX_BATCH_TIME, dispatch_all)
-                .await
-                .is_err()
-            {
-                return plain_status(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    format!("batch exceeded {MAX_BATCH_TIME:?}"),
-                );
-            }
             if responses.is_empty() {
                 plain_status(StatusCode::ACCEPTED, "")
             } else {
