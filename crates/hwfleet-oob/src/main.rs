@@ -20,6 +20,10 @@ use hwfleet_oob::{
 };
 
 /// Command-line interface.
+///
+/// Every subcommand carries its own `--config` (via [`ConfigArg`]) instead of a
+/// global root flag: clap rejects a required global argument, and the flag after
+/// the subcommand keeps the read-only subcommands self-contained.
 #[derive(Debug, clap::Parser)]
 #[command(
     name = "hwfleet-oob",
@@ -27,33 +31,54 @@ use hwfleet_oob::{
     about = "Out-of-band DASH management service and break-glass CLI"
 )]
 struct Cli {
-    /// Path to the YAML configuration file.
-    #[arg(long, global = true)]
-    config: PathBuf,
-
     /// Subcommand to run.
     #[command(subcommand)]
     command: Command,
 }
 
+/// Path to the YAML configuration file.
+#[derive(Debug, clap::Args)]
+struct ConfigArg {
+    /// Path to the YAML configuration file.
+    #[arg(long)]
+    config: PathBuf,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Validate the configuration and credential sources, then exit.
-    Check,
+    Check {
+        /// Configuration source.
+        #[command(flatten)]
+        cfg: ConfigArg,
+    },
     /// Run the MCP and Prometheus service.
-    Serve,
+    Serve {
+        /// Configuration source.
+        #[command(flatten)]
+        cfg: ConfigArg,
+    },
     /// Read WS-Management Identify metadata from a target (read-only).
     Identify {
+        /// Configuration source.
+        #[command(flatten)]
+        cfg: ConfigArg,
         /// Configured target name.
         target: String,
     },
     /// Read the host power state from a target (read-only).
     PowerState {
+        /// Configuration source.
+        #[command(flatten)]
+        cfg: ConfigArg,
         /// Configured target name.
         target: String,
     },
     /// Read hardware inventory from a target (read-only).
     Inventory {
+        /// Configuration source.
+        #[command(flatten)]
+        cfg: ConfigArg,
         /// Configured target name.
         target: String,
     },
@@ -78,26 +103,31 @@ fn init_tracing() {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
-    let config_path = cli.config.to_string_lossy().into_owned();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|err| format!("start async runtime: {err}"))?;
-    runtime.block_on(async_run(cli, &config_path))
+    runtime.block_on(async_run(cli))
 }
 
-async fn async_run(cli: Cli, config_path: &str) -> Result<(), String> {
+async fn async_run(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Command::Check => check(config_path).await,
-        Command::Serve => serve(config_path).await,
-        Command::Identify { target } => read_target(config_path, &target, ReadKind::Identify).await,
-        Command::PowerState { target } => {
-            read_target(config_path, &target, ReadKind::PowerState).await
+        Command::Check { cfg } => check(&config_path(&cfg)).await,
+        Command::Serve { cfg } => serve(&config_path(&cfg)).await,
+        Command::Identify { cfg, target } => {
+            read_target(&config_path(&cfg), &target, ReadKind::Identify).await
         }
-        Command::Inventory { target } => {
-            read_target(config_path, &target, ReadKind::Inventory).await
+        Command::PowerState { cfg, target } => {
+            read_target(&config_path(&cfg), &target, ReadKind::PowerState).await
+        }
+        Command::Inventory { cfg, target } => {
+            read_target(&config_path(&cfg), &target, ReadKind::Inventory).await
         }
     }
+}
+
+fn config_path(cfg: &ConfigArg) -> String {
+    cfg.config.to_string_lossy().into_owned()
 }
 
 async fn check(config_path: &str) -> Result<(), String> {
@@ -250,4 +280,43 @@ async fn readyz() -> &'static str {
 
 async fn metrics_handler(State(metrics): State<Arc<Metrics>>) -> String {
     metrics.render()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn parses_config_after_subcommand() -> TestResult {
+        let cli = Cli::try_parse_from([
+            "hwfleet-oob",
+            "serve",
+            "--config",
+            "/etc/hwfleet/oob-config.yaml",
+        ])?;
+        let Command::Serve { cfg } = cli.command else {
+            return Err("expected serve".into());
+        };
+        assert_eq!(config_path(&cfg), "/etc/hwfleet/oob-config.yaml");
+        Ok(())
+    }
+
+    #[test]
+    fn parses_read_subcommands_with_config_and_target() -> TestResult {
+        let cli = Cli::try_parse_from([
+            "hwfleet-oob",
+            "power-state",
+            "node-a",
+            "--config",
+            "/tmp/c.yaml",
+        ])?;
+        let Command::PowerState { cfg, target } = cli.command else {
+            return Err("expected power-state".into());
+        };
+        assert_eq!(config_path(&cfg), "/tmp/c.yaml");
+        assert_eq!(target, "node-a");
+        Ok(())
+    }
 }
