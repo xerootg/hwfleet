@@ -99,7 +99,8 @@ fn exchange(
     let mut last_err = DashError::Transport("no addresses resolved".to_owned());
     let mut stream = None;
     for addr in addrs {
-        let tcp = match tcp_stream(addr, timeout) {
+        check_deadline(deadline)?;
+        let tcp = match tcp_stream(addr, timeout, deadline) {
             Ok(tcp) => tcp,
             Err(err) => {
                 last_err = err;
@@ -123,14 +124,20 @@ fn exchange(
     read_response(&mut stream, deadline)
 }
 
-fn tcp_stream(addr: std::net::SocketAddr, timeout: Duration) -> Result<TcpStream, DashError> {
-    let stream = TcpStream::connect_timeout(&addr, timeout)
+fn tcp_stream(
+    addr: std::net::SocketAddr,
+    timeout: Duration,
+    deadline: Instant,
+) -> Result<TcpStream, DashError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let socket_timeout = timeout.min(remaining);
+    let stream = TcpStream::connect_timeout(&addr, socket_timeout)
         .map_err(|err| DashError::Transport(format!("connect {addr}: {err}")))?;
     stream
-        .set_read_timeout(Some(timeout))
+        .set_read_timeout(Some(socket_timeout))
         .map_err(|err| DashError::Transport(format!("set read timeout: {err}")))?;
     stream
-        .set_write_timeout(Some(timeout))
+        .set_write_timeout(Some(socket_timeout))
         .map_err(|err| DashError::Transport(format!("set write timeout: {err}")))?;
     Ok(stream)
 }
@@ -224,29 +231,8 @@ fn read_response(stream: &mut Stream, deadline: Instant) -> Result<TransportResp
 
     let (status, www_authenticate, framing) = parse_head(&buf[..header_end + 4])?;
     let mut body: Vec<u8> = buf[header_end + 4..].to_vec();
-    if let Some(len) = framing.content_length {
-        if len > MAX_RESPONSE_BYTES {
-            return Err(DashError::ResponseTooLarge {
-                limit: MAX_RESPONSE_BYTES,
-            });
-        }
-        while body.len() < len {
-            check_deadline(deadline)?;
-            let n = stream
-                .read(&mut chunk)
-                .map_err(|err| DashError::Transport(format!("read body: {err}")))?;
-            if n == 0 {
-                // An unclean close mid-body is a real error even though OpenSSL
-                // tolerates the missing close_notify: the envelope is incomplete.
-                return Err(DashError::Transport(format!(
-                    "connection closed after {} of {len} body bytes",
-                    body.len()
-                )));
-            }
-            body.extend_from_slice(&chunk[..n]);
-        }
-        body.truncate(len);
-    } else if framing.chunked {
+    // RFC 7230 §3.3.3: when both framings are declared, chunked wins.
+    if framing.chunked {
         loop {
             match decode_chunked(&body) {
                 Ok(decoded) => {
@@ -282,6 +268,28 @@ fn read_response(stream: &mut Stream, deadline: Instant) -> Result<TransportResp
                 }
             }
         }
+    } else if let Some(len) = framing.content_length {
+        if len > MAX_RESPONSE_BYTES {
+            return Err(DashError::ResponseTooLarge {
+                limit: MAX_RESPONSE_BYTES,
+            });
+        }
+        while body.len() < len {
+            check_deadline(deadline)?;
+            let n = stream
+                .read(&mut chunk)
+                .map_err(|err| DashError::Transport(format!("read body: {err}")))?;
+            if n == 0 {
+                // An unclean close mid-body is a real error even though OpenSSL
+                // tolerates the missing close_notify: the envelope is incomplete.
+                return Err(DashError::Transport(format!(
+                    "connection closed after {} of {len} body bytes",
+                    body.len()
+                )));
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body.truncate(len);
     } else {
         // No length framing: read until the server closes the connection.
         loop {
@@ -384,6 +392,11 @@ fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, ChunkedError> {
         let size_text = String::from_utf8_lossy(&raw[pos..pos + line_end]);
         let size = usize::from_str_radix(size_text.trim().split(';').next().unwrap_or("0"), 16)
             .map_err(|err| ChunkedError::Malformed(format!("chunk size: {err}")))?;
+        if size > MAX_RESPONSE_BYTES {
+            return Err(ChunkedError::Malformed(format!(
+                "chunk size {size} exceeds the {MAX_RESPONSE_BYTES}-byte response bound"
+            )));
+        }
         pos += line_end + 2;
         if size == 0 {
             return Ok(out);
