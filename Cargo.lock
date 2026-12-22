@@ -438,6 +438,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
 
 [[package]]
+name = "hwfleet-biosmap"
+version = "0.1.0"
+dependencies = [
+ "hwfleet-model",
+ "thiserror",
+]
+
+[[package]]
+name = "hwfleet-efivar"
+version = "0.1.0"
+dependencies = [
+ "hwfleet-model",
+ "hwfleet-testkit",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "hwfleet-model"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "hwfleet-oob"
 version = "0.1.0"
 dependencies = [
@@ -478,6 +504,14 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "hwfleet-testkit"
+version = "0.1.0"
+dependencies = [
+ "hwfleet-model",
+ "tempfile",
 ]
 
 [[package]]

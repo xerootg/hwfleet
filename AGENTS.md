@@ -5,6 +5,10 @@
 1. **Zero legacy:** Never add backwards-compatibility shims, schema converters, transitional adapters, or dead-code fallbacks. Replace wrong models or interfaces cleanly and update all callers, tests, and examples together.
 2. **Git is for history — code describes the present:** Never name files, types, tests, fixtures, comments, or strings after prior audits, waves, tracks, sprints, phases, milestones (`Wave*`, `Phase*`, `M1`/`M2`, `v2`/`v3`), `"smell"`/`"followup"`/`"regression"` grab-bags, or `"fix for X"` lore. Describe current domain behavior and invariants directly.
 3. **Compile-time encapsulation, SPOT & DRY:** Enforce subsystem boundaries through parse-don't-validate types, private fields, cohesive traits, exhaustive matches, and Cargo crate firewalls:
+   - `hwfleet-model` owns the pure fleet domain types and fact vocabulary (identity, versions, capability levels, guards, facts): zero `kube`, zero `serde`, zero async, zero I/O, `#![forbid(unsafe_code)]`.
+   - `hwfleet-formats` is the only crate that parses text formats (Baseline YAML, BIOS map data, fwupd JSON) into model types; it does no I/O.
+   - Only `hwfleet-api` and `hwfleet-kube` see Kubernetes. Hardware backends never see kube or each other; OOB crates never see host crates.
+   - v1 is read-only: no crate writes host configuration, firmware, or NVRAM.
    - `hwfleet-oob-core` owns pure OOB domain types, redacted `Secret`, and `SafetyGuard` with zero `kube`, zero `serde`, zero async, zero I/O, and `#![forbid(unsafe_code)]`.
    - `hwfleet-oob-dash` owns standard DMTF DASH over WS-Management (HTTP 623 / HTTPS 664, RFC 2617/7616 Digest auth) over a minimal blocking HTTP/1.1 transport with zero `kube` and `#![forbid(unsafe_code)]`. Vendor-specific in-band provisioning tools and proprietary key material never enter this repo.
    - `hwfleet-oob` owns off-cluster configuration parsing, the authenticated MCP server, Prometheus exposition, audit logging, and the CLI binary.
