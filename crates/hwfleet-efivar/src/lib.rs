@@ -3,7 +3,9 @@
 //! Variables are read whole, never in slices: partial reads (`od -j`-style
 //! offsets) report stale data on efivarfs. The leading 4-byte attribute word
 //! is stripped and checked, the payload size is bounded, and the parsed GUID
-//! round-trips the efivarfs file-name form.
+//! round-trips the efivarfs file-name form. Names arrive from firmware and
+//! are arbitrary byte sequences in principle, so nothing here may panic on
+//! an unusual name; unparsable names are reported, not silently dropped.
 
 #![forbid(unsafe_code)]
 
@@ -15,9 +17,9 @@ use std::path::{Path, PathBuf};
 
 use hwfleet_model::Guid;
 
-pub use error::EfivarError;
+pub use error::{EfivarError, HeaderError};
 
-/// efivarfs attribute flags (UEFI specification, `EFI_VARIABLE_*`).
+/// efivarfs attribute flags (UEFI `EFI_VARIABLE_*`).
 pub const ATTR_NON_VOLATILE: u32 = 0x0000_0001;
 pub const ATTR_BOOTSERVICE: u32 = 0x0000_0002;
 pub const ATTR_RUNTIME: u32 = 0x0000_0004;
@@ -67,10 +69,10 @@ impl fmt::Display for EfivarAttributes {
         if self.runtime_access() {
             parts.push("RT");
         }
-        if parts.is_empty() {
-            f.write_str("0")
-        } else {
-            f.write_str(&parts.join("+"))
+        match parts.is_empty() {
+            true if self.0 == 0 => f.write_str("0"),
+            true => write!(f, "0x{:x}", self.0),
+            false => f.write_str(&parts.join("+")),
         }
     }
 }
@@ -92,64 +94,59 @@ impl EfivarContent {
 ///
 /// Pure so the header contract is testable without a filesystem: a file
 /// shorter than the header, or one whose payload is empty, is an error, not
-/// an empty varstore.
-pub fn strip_attributes(raw: &[u8]) -> Result<(EfivarAttributes, &[u8]), EfivarError> {
+/// an empty varstore. Errors here carry no path; the filesystem layer wraps
+/// them with one.
+pub fn strip_attributes(raw: &[u8]) -> Result<(EfivarAttributes, &[u8]), HeaderError> {
     if raw.len() < ATTRIBUTE_HEADER_LEN as usize {
-        return Err(EfivarError::TooShort {
-            path: PathBuf::from("<bytes>"),
-            len: raw.len() as u64,
-        });
+        return Err(HeaderError::TooShort { len: raw.len() });
     }
     let mut word = [0u8; 4];
     word.copy_from_slice(&raw[..4]);
     let attributes = EfivarAttributes::from_u32(u32::from_le_bytes(word));
     let payload = &raw[4..];
     if payload.is_empty() {
-        return Err(EfivarError::EmptyPayload {
-            path: PathBuf::from("<bytes>"),
-        });
+        return Err(HeaderError::EmptyPayload);
     }
     Ok((attributes, payload))
 }
 
 /// Reads one variable whole from `<root>/<Name>-<GUID>`.
 pub fn read(root: &Path, name: &str, guid: &Guid) -> Result<EfivarContent, EfivarError> {
-    let path = variable_path(root, name, guid);
-    read_file(&path)
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return Err(EfivarError::InvalidName {
+            name: name.to_owned(),
+        });
+    }
+    read_file(&variable_path(root, name, guid))
 }
 
-/// Reads one variable by its efivarfs file path.
+/// Reads one variable by its efivarfs file path. All bounds are checked on
+/// the bytes actually read, not on a listing taken beforehand.
 pub fn read_file(path: &Path) -> Result<EfivarContent, EfivarError> {
-    let metadata = fs::metadata(path).map_err(|source| EfivarError::Io {
+    let raw = fs::read(path).map_err(|source| EfivarError::Io {
         path: path.to_owned(),
         source,
     })?;
-    if metadata.len() < ATTRIBUTE_HEADER_LEN {
+    if raw.len() < ATTRIBUTE_HEADER_LEN as usize {
         return Err(EfivarError::TooShort {
             path: path.to_owned(),
-            len: metadata.len(),
+            len: raw.len() as u64,
         });
     }
-    if metadata.len() - ATTRIBUTE_HEADER_LEN > MAX_PAYLOAD_BYTES {
+    if raw.len() as u64 - ATTRIBUTE_HEADER_LEN > MAX_PAYLOAD_BYTES {
         return Err(EfivarError::TooLarge {
             path: path.to_owned(),
             max: MAX_PAYLOAD_BYTES,
         });
     }
-    let raw = fs::read(path).map_err(|source| EfivarError::Io {
-        path: path.to_owned(),
-        source,
-    })?;
-    let (attributes, payload) = strip_attributes(&raw).map_err(|mut err| {
-        if let EfivarError::TooShort {
-            path: ref mut p, ..
-        } = err
-        {
-            *p = path.to_owned();
-        } else if let EfivarError::EmptyPayload { path: ref mut p } = err {
-            *p = path.to_owned();
-        }
-        err
+    let (attributes, payload) = strip_attributes(&raw).map_err(|err| match err {
+        HeaderError::TooShort { len } => EfivarError::TooShort {
+            path: path.to_owned(),
+            len: len as u64,
+        },
+        HeaderError::EmptyPayload => EfivarError::EmptyPayload {
+            path: path.to_owned(),
+        },
     })?;
     Ok(EfivarContent {
         attributes,
@@ -157,15 +154,22 @@ pub fn read_file(path: &Path) -> Result<EfivarContent, EfivarError> {
     })
 }
 
-/// Lists the variables under `root` as `(name, GUID)` pairs, parsed from the
-/// `Name-GUID` file names. Unparsable names are skipped: efivarfs carries
-/// test/quirk entries with nonstandard names.
-pub fn list(root: &Path) -> Result<Vec<(String, Guid)>, EfivarError> {
+/// The result of listing one efivarfs directory. `unparsable` holds the
+/// names that did not parse as `Name-GUID`, so a caller can report an
+/// inventory that is knowingly partial instead of silently complete.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VariableListing {
+    pub variables: Vec<(String, Guid)>,
+    pub unparsable: Vec<String>,
+}
+
+/// Lists the variables under `root` from the `Name-GUID` file names.
+pub fn list(root: &Path) -> Result<VariableListing, EfivarError> {
     let entries = fs::read_dir(root).map_err(|source| EfivarError::Io {
         path: root.to_owned(),
         source,
     })?;
-    let mut variables = Vec::new();
+    let mut listing = VariableListing::default();
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
@@ -173,22 +177,28 @@ pub fn list(root: &Path) -> Result<Vec<(String, Guid)>, EfivarError> {
         };
         let file_name = entry.file_name();
         let file_name = file_name.to_string_lossy();
-        if let Some(variable) = parse_variable_name(&file_name) {
-            variables.push(variable);
+        match parse_variable_name(&file_name) {
+            Some(variable) => listing.variables.push(variable),
+            None => listing.unparsable.push(file_name.into_owned()),
         }
     }
-    variables.sort();
-    Ok(variables)
+    listing.variables.sort();
+    listing.unparsable.sort();
+    Ok(listing)
 }
 
 /// Parses an efivarfs file name into `(name, GUID)`. The GUID is the final
 /// 36 characters; the name is everything before the separating dash and may
-/// itself contain dashes.
+/// itself contain dashes. Names are not guaranteed to be ASCII or to sit on
+/// char boundaries, so every slice is boundary-checked and unparsable input
+/// yields `None`, never a panic.
 pub fn parse_variable_name(file_name: &str) -> Option<(String, Guid)> {
     if file_name.len() <= 36 {
         return None;
     }
-    let (name, guid_text) = file_name.split_at(file_name.len() - 36);
+    let split = file_name.len() - 36;
+    let name = file_name.get(..split)?;
+    let guid_text = file_name.get(split..)?;
     let guid = Guid::parse(guid_text).ok()?;
     Some((name.strip_suffix('-')?.to_owned(), guid))
 }
@@ -218,8 +228,24 @@ mod tests {
 
     #[test]
     fn short_and_empty_inputs_are_errors_not_clean() {
-        assert!(strip_attributes(&[1, 0, 0]).is_err());
-        assert!(strip_attributes(&[1, 0, 0, 0]).is_err());
+        assert!(matches!(
+            strip_attributes(&[1, 0, 0]),
+            Err(HeaderError::TooShort { len: 3 })
+        ));
+        assert!(matches!(
+            strip_attributes(&[1, 0, 0, 0]),
+            Err(HeaderError::EmptyPayload)
+        ));
+    }
+
+    #[test]
+    fn unknown_attribute_bits_are_not_silently_zero() {
+        assert_eq!(EfivarAttributes::from_u32(0).to_string(), "0");
+        assert_eq!(EfivarAttributes::from_u32(0x20).to_string(), "0x20");
+        assert_eq!(
+            EfivarAttributes::from_u32(ATTR_NON_VOLATILE | ATTR_RUNTIME).to_string(),
+            "NV+RT"
+        );
     }
 
     #[test]
@@ -252,7 +278,37 @@ mod tests {
     }
 
     #[test]
-    fn lists_and_parses_names_with_dashes() -> TestResult {
+    fn oversize_payload_is_refused() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let guid: Guid = "ec87d643-eba4-4bb5-a1e5-3f3e36b20da9".parse()?;
+        let path = root.path().join(format!("Huge-{guid}"));
+        let mut raw = vec![1u8, 0, 0, 0];
+        raw.resize(4 + MAX_PAYLOAD_BYTES as usize + 1, 0);
+        fs::write(&path, &raw)?;
+        assert!(matches!(
+            read_file(&path),
+            Err(EfivarError::TooLarge { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_names_that_leave_the_root() -> TestResult {
+        let root = tempfile::tempdir()?;
+        let guid: Guid = "ec87d643-eba4-4bb5-a1e5-3f3e36b20da9".parse()?;
+        assert!(matches!(
+            read(root.path(), "../escape", &guid),
+            Err(EfivarError::InvalidName { .. })
+        ));
+        assert!(matches!(
+            read(root.path(), "", &guid),
+            Err(EfivarError::InvalidName { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn lists_and_reports_unparsable_names() -> TestResult {
         let root = tempfile::tempdir()?;
         let setup: Guid = "ec87d643-eba4-4bb5-a1e5-3f3e36b20da9".parse()?;
         let mok: Guid = "4570b7f1-add8-4b7d-ae7f-6f3e4b2a1d05".parse()?;
@@ -265,22 +321,46 @@ mod tests {
             [1u8, 0, 0, 0, 9],
         )?;
         fs::write(root.path().join("not-a-variable"), [1u8, 0, 0, 0, 9])?;
-        let variables = list(root.path())?;
-        assert_eq!(variables.len(), 2);
-        assert_eq!(variables[0].0, "Setup");
-        assert_eq!(variables[1].0, "Some-Name");
-        assert_eq!(variables[1].1, mok);
+        let listing = list(root.path())?;
+        assert_eq!(listing.variables.len(), 2);
+        assert_eq!(listing.variables[0].0, "Setup");
+        assert_eq!(listing.variables[1].0, "Some-Name");
+        assert_eq!(listing.variables[1].1, mok);
+        assert_eq!(listing.unparsable, vec!["not-a-variable".to_owned()]);
         Ok(())
     }
 
     #[test]
-    fn missing_variable_is_io_error() -> TestResult {
-        let root = tempfile::tempdir()?;
+    fn parse_survives_names_off_char_boundaries() {
+        // 1 + 2 + 35 bytes: the split index (len - 36) lands inside the
+        // two-byte 'é', where slicing would panic.
+        let tricky = "a\u{e9}xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+        assert_eq!(tricky.len(), 38);
+        assert!(parse_variable_name(tricky).is_none());
+        // A correct ASCII name still parses, and dashes inside names survive.
+        let guid_text = "ec87d643-eba4-4bb5-a1e5-3f3e36b20da9";
+        let named = format!("Some-Name-{guid_text}");
+        let parsed = parse_variable_name(&named);
+        assert_eq!(
+            parsed,
+            Some((
+                "Some-Name".to_owned(),
+                guid_text
+                    .parse()
+                    .unwrap_or_else(|_| Guid::from_bytes([0; 16]))
+            ))
+        );
+        assert!(parse_variable_name("short").is_none());
+    }
+
+    #[test]
+    fn fake_host_variables_read_through_the_real_reader() -> TestResult {
+        let host = hwfleet_testkit::FakeHost::new()?;
         let guid: Guid = "ec87d643-eba4-4bb5-a1e5-3f3e36b20da9".parse()?;
-        assert!(matches!(
-            read(root.path(), "Absent", &guid),
-            Err(EfivarError::Io { .. })
-        ));
+        host.write_efivar("Setup", &guid, ATTR_NON_VOLATILE | ATTR_RUNTIME, &[9, 8, 7])?;
+        let content = read(&host.efivars(), "Setup", &guid)?;
+        assert_eq!(content.attributes.to_string(), "NV+RT");
+        assert_eq!(content.payload(), &[9, 8, 7]);
         Ok(())
     }
 }

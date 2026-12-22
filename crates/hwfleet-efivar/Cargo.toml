@@ -12,6 +12,7 @@ hwfleet-model.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+hwfleet-testkit.workspace = true
 tempfile.workspace = true
 
 [lints]

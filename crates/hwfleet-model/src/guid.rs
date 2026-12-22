@@ -24,6 +24,9 @@ impl Guid {
         let mut bytes = [0u8; 16];
         let mut offset = 0;
         for (index, part) in parts.iter().enumerate() {
+            if !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(reject("invalid hex"));
+            }
             let raw = u128::from_str_radix(part, 16).map_err(|_| reject("invalid hex"))?;
             let part_bytes = part.len() / 2;
             let be = raw.to_be_bytes();
@@ -111,5 +114,8 @@ mod tests {
     fn rejects_malformed() {
         assert!(Guid::parse("ec87d643eba44bb5a1e53f3e36b20da9").is_err());
         assert!(Guid::parse("zz87d643-eba4-4bb5-a1e5-3f3e36b20da9").is_err());
+        // from_str_radix accepts signs; the digit pre-check must not.
+        assert!(Guid::parse("+c87d643-eba4-4bb5-a1e5-3f3e36b20da9").is_err());
+        assert!(Guid::parse("ec87d64-eba4-4bb5-a1e5-3f3e36b20da9").is_err());
     }
 }

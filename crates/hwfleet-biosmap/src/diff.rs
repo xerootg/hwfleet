@@ -1,47 +1,52 @@
 //! Byte-level store comparison. Reference stores come from the baseline; the
 //! drift engine maps differing offsets to named settings where possible and
 //! reports everything else as unmapped difference bytes.
+//!
+//! All offset arithmetic is `u32`; store widths are bounded at construction,
+//! so no wrap can hide a difference in release builds.
 
 use hwfleet_model::{BiosVersion, Name};
 
+use crate::error::BiosMapError;
 use crate::map::BiosSettingsMap;
 
 /// Offsets where two payloads differ, compared over the shared prefix length.
 /// Extra bytes past the shorter payload are reported individually.
-pub fn differing_offsets(reference: &[u8], current: &[u8]) -> Vec<u16> {
+pub fn differing_offsets(reference: &[u8], current: &[u8]) -> Vec<u32> {
     let mut differing = Vec::new();
     for (index, (a, b)) in reference.iter().zip(current).enumerate() {
         if a != b {
-            differing.push(index as u16);
+            differing.push(index as u32);
         }
     }
     let shared = reference.len().min(current.len());
     for index in shared..reference.len().max(current.len()) {
-        differing.push(index as u16);
+        differing.push(index as u32);
     }
     differing
 }
 
 /// Offsets covered by settings verified on `running`, plus ignore rules.
 /// Unverified settings cover nothing: their bytes are unmapped until they
-/// have been cross-checked on the running BIOS.
-pub fn covered_offsets(map: &BiosSettingsMap, store: &Name, running: &BiosVersion) -> Vec<u16> {
-    let decoder = crate::decode::StoreDecoder::new(map, running);
+/// have been cross-checked on the running BIOS. Returns an empty set when
+/// the running BIOS does not match the map.
+pub fn covered_offsets(map: &BiosSettingsMap, store: &Name, running: &BiosVersion) -> Vec<u32> {
+    let Ok(decoder) = map.decoder(running) else {
+        return Vec::new();
+    };
     let mut covered = Vec::new();
-    for (index, setting) in map.settings.iter().enumerate() {
-        if &setting.store != store || !decoder.is_verified(index) {
-            continue;
-        }
-        for byte in 0..u16::from(setting.size.byte_len()) {
-            covered.push(setting.offset + byte);
+    for setting in map
+        .settings()
+        .iter()
+        .filter(|setting| &setting.store == store && decoder.is_verified(setting))
+    {
+        for byte in 0..u32::from(setting.size.byte_len()) {
+            covered.push(u32::from(setting.offset) + byte);
         }
     }
-    for rule in &map.ignore {
-        if &rule.store != store {
-            continue;
-        }
-        for byte in 0..u16::from(rule.size) {
-            covered.push(rule.offset + byte);
+    for rule in map.ignore().iter().filter(|rule| &rule.store == store) {
+        for byte in 0..u32::from(rule.size) {
+            covered.push(u32::from(rule.offset) + byte);
         }
     }
     covered
@@ -50,24 +55,40 @@ pub fn covered_offsets(map: &BiosSettingsMap, store: &Name, running: &BiosVersio
 /// Differences between two payloads at offsets the map does not name on the
 /// running BIOS. These are the bytes drift reports as unmapped differences;
 /// named settings are compared by value, ignore-listed bytes never report.
+/// Both payloads must match the mapped store size: a wrong-size payload is
+/// an unreadable store, not a wall of differences.
 pub fn unmapped_differences(
     map: &BiosSettingsMap,
     store: &Name,
     running: &BiosVersion,
     reference: &[u8],
     current: &[u8],
-) -> Vec<u16> {
+) -> Result<Vec<u32>, BiosMapError> {
+    let Some(spec) = map.store(store) else {
+        return Err(BiosMapError::UnknownDiffStore {
+            store: store.to_string(),
+        });
+    };
+    let expected = spec.size;
+    let wrong =
+        |actual: &[_]| u64::try_from(actual.len()).unwrap_or(u64::MAX) != u64::from(expected);
+    if wrong(reference) || wrong(current) {
+        return Err(BiosMapError::PayloadSizeMismatch {
+            store: store.to_string(),
+            expected,
+            actual: reference.len().max(current.len()),
+        });
+    }
     let covered = covered_offsets(map, store, running);
-    differing_offsets(reference, current)
+    Ok(differing_offsets(reference, current)
         .into_iter()
         .filter(|offset| !covered.contains(offset))
-        .collect()
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decode::StoreDecoder;
     use crate::map::{SettingOption, SettingSize, SettingSpec, StoreSpec};
     use hwfleet_model::{BiosVersion, DmiProduct};
 
@@ -89,7 +110,7 @@ mod tests {
                 size: SettingSize::Byte,
                 options: vec![SettingOption {
                     value: 1,
-                    meaning: Name::try_new("Enabled")?,
+                    meaning: hwfleet_model::Label::try_new("Enabled")?,
                 }],
                 default: None,
                 verified_on: vec![if verified {
@@ -103,8 +124,8 @@ mod tests {
             })
         };
         let settings = vec![
-            setting("named-ok", 1, true)?,
-            setting("named-future", 5, false)?,
+            setting("cross-checked", 1, true)?,
+            setting("only-0033", 5, false)?,
         ];
         let ignore = vec![crate::map::IgnoreRule {
             store: store.clone(),
@@ -128,13 +149,12 @@ mod tests {
         let running = BiosVersion::try_new("0025")?;
         let reference = [0u8; 8];
         let mut current = [0u8; 8];
-        current[1] = 1; // named-ok: named difference
+        current[1] = 1; // cross-checked: named difference
         current[3] = 9; // unmapped difference
-        current[5] = 1; // named-future: unverified on 0025 -> unmapped difference
+        current[5] = 1; // only-0033: unverified on 0025 -> unmapped difference
         current[7] = 4; // ignore rule: never reports
-        let diffs = unmapped_differences(&map, &store, &running, &reference, &current);
+        let diffs = unmapped_differences(&map, &store, &running, &reference, &current)?;
         assert_eq!(diffs, vec![3, 5]);
-        let _ = StoreDecoder::new(&map, &running);
         Ok(())
     }
 
@@ -143,5 +163,57 @@ mod tests {
         let diffs = differing_offsets(&[1, 2, 3, 4], &[1, 2]);
         assert_eq!(diffs, vec![2, 3]);
         assert!(differing_offsets(&[1, 2], &[1, 2]).is_empty());
+    }
+
+    #[test]
+    fn wrong_size_payload_is_an_error_not_differences() -> TestResult<()> {
+        let map = map()?;
+        let store = Name::try_new("Setup")?;
+        let running = BiosVersion::try_new("0025")?;
+        let error = match unmapped_differences(&map, &store, &running, &[0u8; 8], &[0u8; 16]) {
+            Ok(_) => return Err("size mismatch must be refused".into()),
+            Err(error) => error,
+        };
+        assert!(matches!(error, BiosMapError::PayloadSizeMismatch { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn byte_zero_difference_survives_at_the_width_limit() -> TestResult<()> {
+        // A store at the maximum width with a Word setting ending exactly at
+        // the top: the old u16 math wrapped here and hid a difference at
+        // byte 0 in release builds.
+        let store = Name::try_new("Big")?;
+        let running = BiosVersion::try_new("0025")?;
+        let spec = StoreSpec {
+            name: store.clone(),
+            guid: "ec87d643-eba4-4bb5-a1e5-3f3e36b20da9".parse()?,
+            size: crate::map::MAX_STORE_SIZE,
+        };
+        let setting = SettingSpec {
+            name: Name::try_new("top-word")?,
+            store: store.clone(),
+            offset: u16::MAX - 1, // 65534: the last Word fits a 65536-byte store
+            size: SettingSize::Word,
+            options: Vec::new(),
+            default: None,
+            verified_on: vec![BiosVersion::try_new("0025")?],
+            volatile: false,
+            hidden: false,
+            denied: false,
+        };
+        let map = BiosSettingsMap::try_new(
+            DmiProduct::try_new("node-a")?,
+            running.clone(),
+            vec![spec],
+            vec![setting],
+            Vec::new(),
+        )?;
+        let reference = vec![0u8; crate::map::MAX_STORE_SIZE as usize];
+        let mut current = vec![0u8; crate::map::MAX_STORE_SIZE as usize];
+        current[0] = 9;
+        let diffs = unmapped_differences(&map, &store, &running, &reference, &current)?;
+        assert_eq!(diffs, vec![0]);
+        Ok(())
     }
 }

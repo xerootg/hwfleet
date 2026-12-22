@@ -1,7 +1,24 @@
-//! Capability levels, providers, and reliability (design §3).
+//! Capability levels, providers, and reliability.
 //!
 //! Discovery matches on DMI and proposes levels; probing may only lower a
 //! level, never raise it.
+
+/// What a capability names. Open-vocabulary additions come as new variants;
+/// consumers match exhaustively so a new attribute cannot pass silently.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapabilityAttribute {
+    BiosSettings,
+    SecureBootChain,
+    FirmwareInventory,
+    FirmwareUpdate,
+    Watchdog,
+    KernelLockupPolicy,
+    LinkSpeed,
+    RebootRequest,
+    Console,
+    Power,
+}
 
 /// How much a capability can do, ordered from nothing to fully automated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -51,8 +68,7 @@ pub enum Provider {
 /// One thing a machine can do, at a level, through a provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Capability {
-    /// What this names, e.g. `bios-settings`, `secure-boot-chain`.
-    pub attribute: crate::Name,
+    pub attribute: CapabilityAttribute,
     pub provider: Provider,
     pub level: Level,
     pub reliability: Reliability,

@@ -21,10 +21,10 @@ mod name;
 mod tristate;
 mod version;
 
-pub use capability::{Capability, Level, Provider, Reliability};
+pub use capability::{Capability, CapabilityAttribute, Level, Provider, Reliability};
 pub use error::ModelError;
 pub use facts::{
-    BiosStoreBytes, BiosStoreFacts, BondFacts, DkmsFacts, DkmsModuleFacts, DmiFacts,
+    BiosStoreFacts, BondFacts, Cmdline, DkmsBuild, DkmsFacts, DkmsModuleFacts, DmiFacts,
     EfiBinaryFacts, EsrtEntryFacts, EsrtFirmwareKind, EsrtVersion, FactSet, FileExpectationFact,
     FileFacts, FirmwareFacts, FwupdDeviceFacts, FwupdDeviceState, HsiAttributeFacts, KernelFacts,
     LeftoverFact, LinkFacts, LockdownMode, LockupPolicyFacts, NetworkFacts, OutOfTreeModuleFacts,
@@ -33,6 +33,6 @@ pub use facts::{
 pub use guard::Guard;
 pub use guid::Guid;
 pub use identity::{DmiProduct, DmiVendor, MacAddress, MachineId, MachineIdentity};
-pub use name::{Fingerprint, HostPath, Name};
+pub use name::{Fingerprint, HostPath, Label, Name};
 pub use tristate::Tristate;
 pub use version::{BiosVersion, FirmwareVersion, KernelRelease};

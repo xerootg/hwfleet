@@ -1,7 +1,7 @@
-//! Policy guards carried by hardware profiles (design §3).
+//! Policy guards carried by hardware profiles.
 //!
-//! Guards gate maintenance actions. v1 only reports them; the plan engine in a
-//! later phase evaluates them against hard refusals.
+//! Guards gate maintenance actions. v1 only reports them; the plan engine
+//! evaluates them against hard refusals when write phases arrive.
 
 use crate::name::Name;
 

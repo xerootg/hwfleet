@@ -3,7 +3,7 @@
 use std::fmt;
 
 /// Failures from parse-don't-validate constructors.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("invalid {kind}: {input:?} ({reason})")]
 pub struct ModelError {
     kind: &'static str,
@@ -18,6 +18,21 @@ impl ModelError {
             input: input.to_string(),
             reason,
         }
+    }
+
+    /// Which constructor family failed (`name`, `GUID`, ...).
+    pub fn kind(&self) -> &str {
+        self.kind
+    }
+
+    /// The rejected input, bounded for logs.
+    pub fn input(&self) -> &str {
+        &self.input
+    }
+
+    /// Why the input was rejected.
+    pub fn reason(&self) -> &str {
+        self.reason
     }
 }
 
@@ -37,8 +52,4 @@ impl fmt::Display for Bounded<'_> {
             write!(f, "{}…", &self.0[..end])
         }
     }
-}
-
-pub(crate) fn is_visible_ascii(value: &str) -> bool {
-    value.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }

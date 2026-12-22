@@ -10,11 +10,12 @@ hwfleet-oob (binary: MCP HTTP server, Prometheus /metrics, break-glass CLI)
   │     └── hwfleet-oob-core (pure OOB domain types, redacted Secret, SafetyGuard)
   └── hwfleet-oob-core
 
-host fleet side (v1, read-only):
+host fleet side (read-only v1):
 hwfleet-agent (binary, later PR)   hwfleet-controller (binary, later PR)
   └── collectors/backends ── hwfleet-drift ── hwfleet-desired
         │                                        │
-        └──── hwfleet-biosmap ── hwfleet-efivar ─┤
+        ├──── hwfleet-efivar ────────────────────┤
+        └──── hwfleet-biosmap ───────────────────┤
                      └──── hwfleet-model ────────┘
                                   │
                     hwfleet-formats (only text-format parser)

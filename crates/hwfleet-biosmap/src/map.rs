@@ -1,10 +1,26 @@
 //! The map type: which varstore bytes have names, on which BIOS versions.
+//!
+//! A map targets one DMI product at one exact BIOS version. Its fields are
+//! private and validated at construction: consumers can read the map but
+//! cannot push a setting, move an offset, or clear the ignore list after the
+//! checks have run. The decoder obtained through
+//! [`BiosSettingsMap::decoder`] refuses a running BIOS the map does not
+//! target; per-setting `verified_on` then decides which of the map's named
+//! settings decode on that BIOS.
+//!
+//! Varstore width is bounded (`MAX_STORE_SIZE`): real setup varstores are a
+//! few KiB and efivarfs variables max out well below the bound, and the
+//! bound keeps every offset calculation far inside `u32`.
 
 use std::collections::BTreeSet;
 
 use hwfleet_model::{BiosVersion, DmiProduct, Guid, Name};
 
+use crate::decode::StoreDecoder;
 use crate::error::BiosMapError;
+
+/// Upper bound for one mapped varstore, in bytes.
+pub const MAX_STORE_SIZE: u32 = 65_536;
 
 /// Named access width for one setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,10 +61,12 @@ pub struct SettingSpec {
     /// The value the platform ships with, when known.
     pub default: Option<u64>,
     /// BIOS versions on which this offset was cross-checked live. Only on
-    /// these versions does the setting decode to a named value.
+    /// these versions does the setting decode to a named value. A map targets
+    /// one BIOS version; a setting is named only when the running BIOS is in
+    /// this list.
     pub verified_on: Vec<BiosVersion>,
     /// The byte changes at runtime by itself (timers, counters); drift must
-    /// never report it.
+    /// never report it as a difference.
     pub volatile: bool,
     /// Present in the vendor UI but not maintained; informational.
     pub hidden: bool,
@@ -60,7 +78,7 @@ pub struct SettingSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingOption {
     pub value: u64,
-    pub meaning: Name,
+    pub meaning: hwfleet_model::Label,
 }
 
 /// A byte that is known to move or is unexplained, with the reason it is not
@@ -85,18 +103,20 @@ pub struct StoreSpec {
 /// A complete map for one DMI product at one BIOS version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BiosSettingsMap {
-    pub product: DmiProduct,
-    pub bios_version: BiosVersion,
-    pub stores: Vec<StoreSpec>,
-    pub settings: Vec<SettingSpec>,
-    pub ignore: Vec<IgnoreRule>,
+    product: DmiProduct,
+    bios_version: BiosVersion,
+    stores: Vec<StoreSpec>,
+    settings: Vec<SettingSpec>,
+    ignore: Vec<IgnoreRule>,
 }
 
 impl BiosSettingsMap {
-    /// Validates structural invariants: every setting and ignore rule points
-    /// at a store in this map, ranges stay inside their store, names are
-    /// unique, every setting lists at least one verified version, and ignore
-    /// rules never overlap a named setting.
+    /// Validates structural invariants: the store width is bounded; store
+    /// names and GUIDs are unique; every setting and ignore rule points at a
+    /// store in this map and stays inside it (arithmetic in `u32`, so no
+    /// overflow path exists); setting names are unique; every setting lists
+    /// at least one verified version; every ignore rule carries a reason and
+    /// never overlaps a named setting.
     pub fn try_new(
         product: DmiProduct,
         bios_version: BiosVersion,
@@ -104,18 +124,39 @@ impl BiosSettingsMap {
         settings: Vec<SettingSpec>,
         ignore: Vec<IgnoreRule>,
     ) -> Result<Self, BiosMapError> {
-        let store_sizes: BTreeSet<Name> = stores.iter().map(|s| s.name.clone()).collect();
+        let mut seen_names = BTreeSet::new();
+        let mut seen_guids = BTreeSet::new();
+        for store in &stores {
+            if store.size > MAX_STORE_SIZE {
+                return Err(BiosMapError::StoreTooLarge {
+                    store: store.name.to_string(),
+                    size: store.size,
+                    max: MAX_STORE_SIZE,
+                });
+            }
+            if !seen_names.insert(store.name.clone()) {
+                return Err(BiosMapError::DuplicateStore {
+                    store: store.name.to_string(),
+                });
+            }
+            if !seen_guids.insert(store.guid) {
+                return Err(BiosMapError::DuplicateStoreGuid {
+                    guid: store.guid.to_string(),
+                });
+            }
+        }
+        let store_names: BTreeSet<Name> = stores.iter().map(|s| s.name.clone()).collect();
         let size_of = |store: &Name| -> u32 {
             stores
                 .iter()
-                .find(|s| s.name == *store)
+                .find(|s| &s.name == store)
                 .map(|s| s.size)
                 .unwrap_or(0)
         };
-        let mut seen_names = BTreeSet::new();
+        let mut seen_settings = BTreeSet::new();
         for setting in &settings {
             let name = setting.name.as_str();
-            if !store_sizes.contains(&setting.store) {
+            if !store_names.contains(&setting.store) {
                 return Err(BiosMapError::UnknownStore {
                     setting: name.to_owned(),
                     store: setting.store.to_string(),
@@ -136,23 +177,40 @@ impl BiosSettingsMap {
                     setting: name.to_owned(),
                 });
             }
-            if !seen_names.insert(setting.name.clone()) {
+            if !seen_settings.insert(setting.name.clone()) {
                 return Err(BiosMapError::DuplicateSetting {
                     setting: name.to_owned(),
                 });
             }
         }
         for rule in &ignore {
-            if !store_sizes.contains(&rule.store) {
+            if !store_names.contains(&rule.store) {
                 return Err(BiosMapError::UnknownIgnoreStore {
+                    store: rule.store.to_string(),
+                    offset: rule.offset,
+                });
+            }
+            let store_size = size_of(&rule.store);
+            let end = u32::from(rule.offset) + u32::from(rule.size);
+            if end > store_size {
+                return Err(BiosMapError::IgnoreOutsideStore {
+                    store: rule.store.to_string(),
+                    offset: rule.offset,
+                    size: rule.size,
+                    store_size,
+                });
+            }
+            if rule.reason.trim().is_empty() {
+                return Err(BiosMapError::IgnoreEmptyReason {
                     store: rule.store.to_string(),
                     offset: rule.offset,
                 });
             }
             let overlaps_setting = settings.iter().any(|setting| {
                 setting.store == rule.store
-                    && setting.offset < rule.offset + u16::from(rule.size)
-                    && rule.offset < setting.offset + u16::from(setting.size.byte_len())
+                    && u32::from(setting.offset) < end
+                    && u32::from(rule.offset)
+                        < u32::from(setting.offset) + u32::from(setting.size.byte_len())
             });
             if overlaps_setting {
                 return Err(BiosMapError::IgnoreOverlapsSetting {
@@ -170,7 +228,44 @@ impl BiosSettingsMap {
         })
     }
 
+    pub fn product(&self) -> &DmiProduct {
+        &self.product
+    }
+
+    /// The exact BIOS version this map targets.
+    pub fn bios_version(&self) -> &BiosVersion {
+        &self.bios_version
+    }
+
+    pub fn stores(&self) -> &[StoreSpec] {
+        &self.stores
+    }
+
+    pub fn settings(&self) -> &[SettingSpec] {
+        &self.settings
+    }
+
+    pub fn ignore(&self) -> &[IgnoreRule] {
+        &self.ignore
+    }
+
     pub fn store(&self, name: &Name) -> Option<&StoreSpec> {
         self.stores.iter().find(|s| &s.name == name)
+    }
+
+    /// Builds a decoder for a machine running `running`. Refuses a BIOS this
+    /// map does not target: a map built from one version's variable layout
+    /// must never name bytes on another.
+    pub fn decoder<'s, 'r>(
+        &'s self,
+        running: &'r BiosVersion,
+    ) -> Result<StoreDecoder<'s, 'r>, BiosMapError> {
+        if running != &self.bios_version {
+            return Err(BiosMapError::MapVersionMismatch {
+                map_version: self.bios_version.to_string(),
+                running: running.to_string(),
+            });
+        }
+        Ok(StoreDecoder { map: self, running })
     }
 }

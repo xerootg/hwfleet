@@ -2,14 +2,17 @@
 //!
 //! Every structure is read-only observed state. Fields use [`Tristate`] or
 //! `Option` where the source can be missing; nothing here is inferred to be
-//! "good". Raw BIOS store payloads are carried for local decode and diff, but
+//! "good". Raw BIOS store payloads are carried for local decode and diff;
 //! their `Debug` output stays bounded so logs never dump varstore contents.
 
+use std::fmt;
 use std::time::Duration;
+
+use sha2::{Digest, Sha256};
 
 use crate::guid::Guid;
 use crate::identity::MachineIdentity;
-use crate::name::{Fingerprint, HostPath, Name};
+use crate::name::{Fingerprint, HostPath, Label, Name};
 use crate::tristate::Tristate;
 use crate::version::{BiosVersion, FirmwareVersion, KernelRelease};
 
@@ -33,13 +36,13 @@ pub struct FactSet {
 /// DMI-reported firmware identity.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DmiFacts {
-    pub bios_vendor: Option<Name>,
+    pub bios_vendor: Option<Label>,
     pub bios_version: Option<BiosVersion>,
     /// Legacy BIOS release number, e.g. `5.29`.
-    pub bios_release: Option<Name>,
+    pub bios_release: Option<Label>,
 }
 
-/// Secure Boot chain of trust (design §3, owner note of 2026-12-19).
+/// Secure Boot chain of trust.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SecureBootFacts {
     pub enabled: Tristate,
@@ -63,7 +66,7 @@ pub struct SecureBootFacts {
 /// fingerprint. Certificate bodies never enter the fact set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyFacts {
-    pub subject: Name,
+    pub subject: Label,
     pub fingerprint: Fingerprint,
 }
 
@@ -79,7 +82,7 @@ pub struct ShimFacts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EfiBinaryFacts {
     pub path: HostPath,
-    pub signer: Option<Name>,
+    pub signer: Option<Label>,
     pub signer_fingerprint: Option<Fingerprint>,
     pub allowed_by_db: Tristate,
 }
@@ -88,15 +91,45 @@ pub struct EfiBinaryFacts {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct KernelFacts {
     pub release: Option<KernelRelease>,
-    /// Raw kernel command line; drift checks containment.
-    pub cmdline: Option<String>,
+    /// Raw kernel command line. `Debug` never prints it; drift reads it
+    /// through [`Cmdline::as_str`].
+    pub cmdline: Option<Cmdline>,
     pub lockdown: LockdownMode,
     /// Numeric taint value from `/proc/sys/kernel/taint`.
     pub taint: Option<u64>,
     /// A module tree exists for the running release.
     pub running_modules_tree: Tristate,
-    /// Newest kernel release with an installed module tree.
-    pub newest_installed_kernel: Option<KernelRelease>,
+    /// The kernel release the next boot would run, as ordered by the
+    /// collector. Absent when nothing newer than the running release is
+    /// installed.
+    pub pending_kernel: Option<KernelRelease>,
+}
+
+/// Raw kernel command line. `Debug` redacts it (command lines can carry
+/// secrets); [`Cmdline::as_str`] is the controlled read for drift checks.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Cmdline(String);
+
+impl Cmdline {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Cmdline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Cmdline(<{} bytes, redacted>)", self.0.len())
+    }
+}
+
+impl fmt::Display for Cmdline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// Kernel lockdown mode, as advertised by securityfs.
@@ -109,7 +142,8 @@ pub enum LockdownMode {
     Confidentiality,
 }
 
-/// Pending-reboot detection (Ubuntu `reboot-required`, Arch kernel skew).
+/// Pending-reboot detection (Ubuntu `reboot-required`, kernel skew where the
+/// running module tree is older than what is installed).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PendingRebootFacts {
     pub required: Tristate,
@@ -128,25 +162,33 @@ pub struct DkmsFacts {
     pub out_of_tree: Vec<OutOfTreeModuleFacts>,
 }
 
-/// One DKMS module: which versions are built for which kernels.
+/// One DKMS module: every (source version, kernel) pair that is built.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DkmsModuleFacts {
     pub name: Name,
-    pub versions: Vec<Name>,
-    pub built_for: Vec<KernelRelease>,
+    pub builds: Vec<DkmsBuild>,
 }
 
-/// An out-of-tree module on disk. `signer` is whoever signed the `.ko`, not
-/// necessarily an enrolled key; drift decides whether that is a problem.
+/// One DKMS build of one module version for one kernel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DkmsBuild {
+    pub version: Name,
+    pub kernel: KernelRelease,
+}
+
+/// An out-of-tree module on disk, bound to the kernel tree it lives under.
+/// `signer` is whoever signed the `.ko`, not necessarily an enrolled key;
+/// drift decides whether that is a problem.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutOfTreeModuleFacts {
     pub name: Name,
-    pub signer: Option<Name>,
+    pub kernel: KernelRelease,
+    pub signer: Option<Label>,
     pub signer_fingerprint: Option<Fingerprint>,
     pub loaded: Tristate,
 }
 
-/// Watchdog facts (in-band recovery layer, design §3).
+/// Watchdog facts for the in-band recovery layer.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WatchdogFacts {
     /// A watchdog device exists and is active.
@@ -216,7 +258,7 @@ pub struct EsrtEntryFacts {
     pub last_attempt_version: Option<EsrtVersion>,
 }
 
-/// ESRT firmware type (UEFI specification table `EFI_SYSTEM_RESOURCE_ENTRY`).
+/// ESRT firmware type (`EFI_SYSTEM_RESOURCE_ENTRY`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EsrtFirmwareKind {
     #[default]
@@ -242,8 +284,8 @@ impl EsrtFirmwareKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct EsrtVersion(pub u32);
 
-impl std::fmt::Display for EsrtVersion {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for EsrtVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "0x{:08x}", self.0)
     }
 }
@@ -252,7 +294,7 @@ impl std::fmt::Display for EsrtVersion {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FwupdDeviceFacts {
     pub id: Name,
-    pub name: Name,
+    pub name: Label,
     pub version: Option<FirmwareVersion>,
     pub latest_version: Option<FirmwareVersion>,
     pub state: FwupdDeviceState,
@@ -261,11 +303,11 @@ pub struct FwupdDeviceFacts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FwupdDeviceState {
     /// An update is applicable.
-    #[default]
     Available,
     UpToDate,
     /// The device exists but fwupd cannot currently handle it.
     Unavailable,
+    #[default]
     Unknown,
 }
 
@@ -277,52 +319,59 @@ pub struct HsiAttributeFacts {
 }
 
 /// A BIOS setup varstore, with its raw payload for local decode and diff.
+/// The payload fingerprint is computed here, so a store can never disagree
+/// with its own hash.
 #[derive(Clone, PartialEq, Eq)]
 pub struct BiosStoreFacts {
-    pub name: Name,
-    pub guid: Guid,
-    pub size: u32,
-    pub fingerprint: Fingerprint,
-    payload: BiosStoreBytes,
+    name: Name,
+    guid: Guid,
+    fingerprint: Fingerprint,
+    payload: Vec<u8>,
 }
 
 impl BiosStoreFacts {
-    pub fn new(name: Name, guid: Guid, fingerprint: Fingerprint, payload: Vec<u8>) -> Self {
-        let size = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+    pub fn new(name: Name, guid: Guid, payload: Vec<u8>) -> Self {
+        let digest: [u8; 32] = Sha256::digest(&payload).into();
         Self {
             name,
             guid,
-            size,
-            fingerprint,
-            payload: BiosStoreBytes(payload),
+            fingerprint: Fingerprint::from_digest32(digest),
+            payload,
         }
+    }
+
+    pub fn name(&self) -> &Name {
+        &self.name
+    }
+
+    pub fn guid(&self) -> &Guid {
+        &self.guid
+    }
+
+    /// SHA-256 of the payload, lowercase hex.
+    pub fn fingerprint(&self) -> &Fingerprint {
+        &self.fingerprint
     }
 
     /// The varstore payload without the efivarfs attribute header.
     pub fn payload(&self) -> &[u8] {
-        &self.payload.0
+        &self.payload
+    }
+
+    /// Payload size in bytes.
+    pub fn size(&self) -> u32 {
+        u32::try_from(self.payload.len()).unwrap_or(u32::MAX)
     }
 }
 
-impl std::fmt::Debug for BiosStoreFacts {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for BiosStoreFacts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BiosStoreFacts")
             .field("name", &self.name)
             .field("guid", &self.guid)
-            .field("size", &self.size)
+            .field("size", &self.size())
             .field("fingerprint", &self.fingerprint)
             .finish_non_exhaustive()
-    }
-}
-
-/// Varstore bytes whose `Debug` never prints content: only the size. The
-/// hash lives on the owning [`BiosStoreFacts`].
-#[derive(Clone, PartialEq, Eq)]
-pub struct BiosStoreBytes(Vec<u8>);
-
-impl std::fmt::Debug for BiosStoreBytes {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "BiosStoreBytes({} bytes)", self.0.len())
     }
 }
 
@@ -361,20 +410,45 @@ mod tests {
     use crate::ModelError;
 
     #[test]
-    fn bios_store_debug_hides_payload() -> Result<(), ModelError> {
+    fn bios_store_computes_and_hides_payload() -> Result<(), ModelError> {
         let store = BiosStoreFacts::new(
             Name::try_new("Setup")?,
             Guid::parse("ec87d643-eba4-4bb5-a1e5-3f3e36b20da9")?,
-            Fingerprint::try_new(
-                "abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234",
-            )?,
             vec![0xde, 0xad],
         );
         let text = format!("{store:?}");
         assert!(!text.contains("dead"));
         assert!(text.contains("size: 2"));
         assert_eq!(store.payload(), &[0xde, 0xad]);
+        assert_eq!(store.size(), 2);
+        // The fingerprint is the real SHA-256 of the payload, computed here.
+        assert_eq!(
+            store.fingerprint().as_str(),
+            "59ca84fb79f2a7447b9e82c7412df58c688910cba202b7d4e9bf329ce07f931c"
+        );
+        // Two payloads with one differing byte get different fingerprints.
+        let other = BiosStoreFacts::new(
+            Name::try_new("Setup")?,
+            Guid::parse("ec87d643-eba4-4bb5-a1e5-3f3e36b20da9")?,
+            vec![0xde, 0xad, 0x01],
+        );
+        assert_ne!(store.fingerprint(), other.fingerprint());
         Ok(())
+    }
+
+    #[test]
+    fn cmdline_debug_is_redacted() -> Result<(), ModelError> {
+        let cmdline = Cmdline::new("root=/dev/nvme0n1p2 quiet");
+        let text = format!("{cmdline:?}");
+        assert!(!text.contains("nvme0n1p2"));
+        assert!(text.contains("redacted"));
+        assert_eq!(cmdline.as_str(), "root=/dev/nvme0n1p2 quiet");
+        Ok(())
+    }
+
+    #[test]
+    fn fwupd_state_defaults_to_unknown() {
+        assert_eq!(FwupdDeviceState::default(), FwupdDeviceState::Unknown);
     }
 
     #[test]
