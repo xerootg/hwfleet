@@ -106,7 +106,9 @@ pub struct KernelFacts {
 }
 
 /// Raw kernel command line. `Debug` redacts it (command lines can carry
-/// secrets); [`Cmdline::as_str`] is the controlled read for drift checks.
+/// secrets), and there is deliberately no `Display`: log lines must not be
+/// able to print it by accident. [`Cmdline::as_str`] is the controlled read
+/// for drift checks.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Cmdline(String);
 
@@ -123,12 +125,6 @@ impl Cmdline {
 impl fmt::Debug for Cmdline {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Cmdline(<{} bytes, redacted>)", self.0.len())
-    }
-}
-
-impl fmt::Display for Cmdline {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
     }
 }
 

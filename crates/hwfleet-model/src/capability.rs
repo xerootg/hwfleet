@@ -3,9 +3,9 @@
 //! Discovery matches on DMI and proposes levels; probing may only lower a
 //! level, never raise it.
 
-/// What a capability names. Open-vocabulary additions come as new variants;
-/// consumers match exhaustively so a new attribute cannot pass silently.
-#[non_exhaustive]
+/// What a capability names. Consumers match exhaustively, so a new attribute
+/// cannot pass silently; adding a variant is a compile-time event for every
+/// consumer in the workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapabilityAttribute {
     BiosSettings,

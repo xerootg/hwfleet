@@ -120,9 +120,27 @@ pub fn read(root: &Path, name: &str, guid: &Guid) -> Result<EfivarContent, Efiva
     read_file(&variable_path(root, name, guid))
 }
 
-/// Reads one variable by its efivarfs file path. All bounds are checked on
-/// the bytes actually read, not on a listing taken beforehand.
+/// Reads one variable by its efivarfs file path. The read itself is bounded
+/// by a size check on the directory listing first — a file that claims to be
+/// huge is refused before any allocation — and every bound is re-checked on
+/// the bytes actually read, because efivarfs entries can change underneath.
 pub fn read_file(path: &Path) -> Result<EfivarContent, EfivarError> {
+    let declared = fs::metadata(path).map_err(|source| EfivarError::Io {
+        path: path.to_owned(),
+        source,
+    })?;
+    if declared.len() < ATTRIBUTE_HEADER_LEN {
+        return Err(EfivarError::TooShort {
+            path: path.to_owned(),
+            len: declared.len(),
+        });
+    }
+    if declared.len() - ATTRIBUTE_HEADER_LEN > MAX_PAYLOAD_BYTES {
+        return Err(EfivarError::TooLarge {
+            path: path.to_owned(),
+            max: MAX_PAYLOAD_BYTES,
+        });
+    }
     let raw = fs::read(path).map_err(|source| EfivarError::Io {
         path: path.to_owned(),
         source,

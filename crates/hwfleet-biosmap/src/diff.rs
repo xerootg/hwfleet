@@ -5,7 +5,7 @@
 //! All offset arithmetic is `u32`; store widths are bounded at construction,
 //! so no wrap can hide a difference in release builds.
 
-use hwfleet_model::{BiosVersion, Name};
+use hwfleet_model::{BiosVersion, DmiProduct, Name};
 
 use crate::error::BiosMapError;
 use crate::map::BiosSettingsMap;
@@ -28,12 +28,16 @@ pub fn differing_offsets(reference: &[u8], current: &[u8]) -> Vec<u32> {
 
 /// Offsets covered by settings verified on `running`, plus ignore rules.
 /// Unverified settings cover nothing: their bytes are unmapped until they
-/// have been cross-checked on the running BIOS. Returns an empty set when
-/// the running BIOS does not match the map.
-pub fn covered_offsets(map: &BiosSettingsMap, store: &Name, running: &BiosVersion) -> Vec<u32> {
-    let Ok(decoder) = map.decoder(running) else {
-        return Vec::new();
-    };
+/// have been cross-checked on the running BIOS. Errors when the map does
+/// not target this product or BIOS: an empty set would silently drop
+/// every difference.
+pub fn covered_offsets(
+    map: &BiosSettingsMap,
+    product: &DmiProduct,
+    store: &Name,
+    running: &BiosVersion,
+) -> Result<Vec<u32>, BiosMapError> {
+    let decoder = map.decoder(product, running)?;
     let mut covered = Vec::new();
     for setting in map
         .settings()
@@ -49,7 +53,7 @@ pub fn covered_offsets(map: &BiosSettingsMap, store: &Name, running: &BiosVersio
             covered.push(u32::from(rule.offset) + byte);
         }
     }
-    covered
+    Ok(covered)
 }
 
 /// Differences between two payloads at offsets the map does not name on the
@@ -59,6 +63,7 @@ pub fn covered_offsets(map: &BiosSettingsMap, store: &Name, running: &BiosVersio
 /// an unreadable store, not a wall of differences.
 pub fn unmapped_differences(
     map: &BiosSettingsMap,
+    product: &DmiProduct,
     store: &Name,
     running: &BiosVersion,
     reference: &[u8],
@@ -79,7 +84,7 @@ pub fn unmapped_differences(
             actual: reference.len().max(current.len()),
         });
     }
-    let covered = covered_offsets(map, store, running);
+    let covered = covered_offsets(map, product, store, running)?;
     Ok(differing_offsets(reference, current)
         .into_iter()
         .filter(|offset| !covered.contains(offset))
@@ -147,13 +152,14 @@ mod tests {
         let map = map()?;
         let store = Name::try_new("Setup")?;
         let running = BiosVersion::try_new("0025")?;
+        let product = DmiProduct::try_new("node-a")?;
         let reference = [0u8; 8];
         let mut current = [0u8; 8];
         current[1] = 1; // cross-checked: named difference
         current[3] = 9; // unmapped difference
         current[5] = 1; // only-0033: unverified on 0025 -> unmapped difference
         current[7] = 4; // ignore rule: never reports
-        let diffs = unmapped_differences(&map, &store, &running, &reference, &current)?;
+        let diffs = unmapped_differences(&map, &product, &store, &running, &reference, &current)?;
         assert_eq!(diffs, vec![3, 5]);
         Ok(())
     }
@@ -170,10 +176,12 @@ mod tests {
         let map = map()?;
         let store = Name::try_new("Setup")?;
         let running = BiosVersion::try_new("0025")?;
-        let error = match unmapped_differences(&map, &store, &running, &[0u8; 8], &[0u8; 16]) {
-            Ok(_) => return Err("size mismatch must be refused".into()),
-            Err(error) => error,
-        };
+        let product = DmiProduct::try_new("node-a")?;
+        let error =
+            match unmapped_differences(&map, &product, &store, &running, &[0u8; 8], &[0u8; 16]) {
+                Ok(_) => return Err("size mismatch must be refused".into()),
+                Err(error) => error,
+            };
         assert!(matches!(error, BiosMapError::PayloadSizeMismatch { .. }));
         Ok(())
     }
@@ -185,6 +193,7 @@ mod tests {
         // byte 0 in release builds.
         let store = Name::try_new("Big")?;
         let running = BiosVersion::try_new("0025")?;
+        let product = DmiProduct::try_new("node-a")?;
         let spec = StoreSpec {
             name: store.clone(),
             guid: "ec87d643-eba4-4bb5-a1e5-3f3e36b20da9".parse()?,
@@ -212,7 +221,7 @@ mod tests {
         let reference = vec![0u8; crate::map::MAX_STORE_SIZE as usize];
         let mut current = vec![0u8; crate::map::MAX_STORE_SIZE as usize];
         current[0] = 9;
-        let diffs = unmapped_differences(&map, &store, &running, &reference, &current)?;
+        let diffs = unmapped_differences(&map, &product, &store, &running, &reference, &current)?;
         assert_eq!(diffs, vec![0]);
         Ok(())
     }

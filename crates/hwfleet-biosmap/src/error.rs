@@ -48,6 +48,11 @@ pub enum BiosMapError {
         "ignore rule on store {store} at offset {offset:#x}: every ignored byte needs a recorded reason"
     )]
     IgnoreEmptyReason { store: String, offset: u16 },
+    #[error("this map targets product {map_product}, not {product}")]
+    MapProductMismatch {
+        map_product: String,
+        product: String,
+    },
     #[error("this map targets BIOS {map_version}, not the running {running}")]
     MapVersionMismatch {
         map_version: String,

@@ -305,7 +305,8 @@ mod tests {
     fn decodes_only_verified_settings_and_carries_flags() -> TestResult<()> {
         let map = test_map()?;
         let running = BiosVersion::try_new("0025")?;
-        let decoder = map.decoder(&running)?;
+        let product = DmiProduct::try_new("node-a")?;
+        let decoder = map.decoder(&product, &running)?;
         let mut payload = [0u8; 16];
         payload[1] = 1;
         payload[4] = 0;
@@ -333,7 +334,8 @@ mod tests {
     fn unverified_settings_stay_unmapped_bytes() -> TestResult<()> {
         let map = test_map()?;
         let running = BiosVersion::try_new("0025")?;
-        let decoder = map.decoder(&running)?;
+        let product = DmiProduct::try_new("node-a")?;
+        let decoder = map.decoder(&product, &running)?;
         let payload = [0u8; 16];
         let decoded = decoder.decode_store(&Name::try_new("Setup")?, Some(&payload));
         // The 0033-only setting must not appear on a 0025 machine.
@@ -351,7 +353,8 @@ mod tests {
     fn unreadable_stores_state_their_reason() -> TestResult<()> {
         let map = test_map()?;
         let running = BiosVersion::try_new("0025")?;
-        let decoder = map.decoder(&running)?;
+        let product = DmiProduct::try_new("node-a")?;
+        let decoder = map.decoder(&product, &running)?;
         let store = Name::try_new("Setup")?;
         let decoded = decoder.decode_store(&store, None);
         assert_eq!(decoded.unreadable(), Some(&StoreUnreadable::Absent));
@@ -371,7 +374,8 @@ mod tests {
     fn store_not_in_map_is_not_in_map_never_clean() -> TestResult<()> {
         let map = test_map()?;
         let running = BiosVersion::try_new("0025")?;
-        let decoder = map.decoder(&running)?;
+        let product = DmiProduct::try_new("node-a")?;
+        let decoder = map.decoder(&product, &running)?;
         let decoded = decoder.decode_store(&Name::try_new("AbsentStore")?, Some(&[0u8; 4]));
         assert_eq!(decoded.unreadable(), Some(&StoreUnreadable::NotInMap));
         assert_eq!(decoded.unmapped_bytes(), None);
@@ -381,12 +385,26 @@ mod tests {
     #[test]
     fn decoder_refuses_a_bios_the_map_does_not_target() -> TestResult<()> {
         let map = test_map()?;
+        let product = DmiProduct::try_new("node-a")?;
         let wrong = BiosVersion::try_new("0033")?;
-        let error = match map.decoder(&wrong) {
+        let error = match map.decoder(&product, &wrong) {
             Ok(_) => return Err("mismatched BIOS must be refused".into()),
             Err(error) => error,
         };
         assert!(matches!(error, BiosMapError::MapVersionMismatch { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn decoder_refuses_another_product() -> TestResult<()> {
+        let map = test_map()?;
+        let running = BiosVersion::try_new("0025")?;
+        let other = DmiProduct::try_new("node-b")?;
+        let error = match map.decoder(&other, &running) {
+            Ok(_) => return Err("a foreign product must be refused".into()),
+            Err(error) => error,
+        };
+        assert!(matches!(error, BiosMapError::MapProductMismatch { .. }));
         Ok(())
     }
 

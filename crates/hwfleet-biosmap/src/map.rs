@@ -253,13 +253,20 @@ impl BiosSettingsMap {
         self.stores.iter().find(|s| &s.name == name)
     }
 
-    /// Builds a decoder for a machine running `running`. Refuses a BIOS this
-    /// map does not target: a map built from one version's variable layout
-    /// must never name bytes on another.
+    /// Builds a decoder for a machine of `product` running `running`.
+    /// Refuses a product or BIOS this map does not target: a map built from
+    /// one machine's variable layout must never name bytes on another.
     pub fn decoder<'s, 'r>(
         &'s self,
+        product: &DmiProduct,
         running: &'r BiosVersion,
     ) -> Result<StoreDecoder<'s, 'r>, BiosMapError> {
+        if product != &self.product {
+            return Err(BiosMapError::MapProductMismatch {
+                map_product: self.product.to_string(),
+                product: product.to_string(),
+            });
+        }
         if running != &self.bios_version {
             return Err(BiosMapError::MapVersionMismatch {
                 map_version: self.bios_version.to_string(),
